@@ -30,7 +30,7 @@ import {
 // Pra trocar pra Claude (Opus), basta cadastrar credencial Anthropic e mudar
 // LLM_PROVIDER abaixo pra 'anthropic' + importar de '../_shared/anthropic.ts'.
 import { callGemini, GeminiError, type GeminiPart, type GeminiTurn } from '../_shared/gemini.ts';
-import { callClaude, type ClaudeContent } from '../_shared/anthropic.ts';
+import { callClaude, ClaudeError, type ClaudeContent } from '../_shared/anthropic.ts';
 import { PROMPT_VERSION, SYSTEM_PROMPT } from './prompt-v3.ts';
 
 // gemini-2.5-pro (definitivo). Tentamos 3.1-pro-preview duas vezes mas com
@@ -40,11 +40,16 @@ import { PROMPT_VERSION, SYSTEM_PROMPT } from './prompt-v3.ts';
 // pelas 3 camadas de recuperação (v8): JSON.parse direto + jsonrepair +
 // truncate-to-last-valid. Mais robusto pro pipeline atual.
 const GEMINI_MODEL = 'gemini-2.5-pro';
-// Claude Sonnet 4.5 (snapshot 20250929, mesmo usado no claudio-chat).
-// Boa qualidade pra parsing de planilhas complexas, custo $3/$15 por M
-// tokens. Anthropic API exige ID com versão completa — nomes curtos
-// (claude-sonnet-4-5) retornam 400 "invalid model".
-const CLAUDE_MODEL = 'claude-sonnet-4-5-20250929';
+// Claude Sonnet 5.5 ($2/$10 por M tokens). Substitui o Sonnet 4.5
+// (claude-sonnet-4-5-20250929), APOSENTADO pela Anthropic em 30/11/2026:
+// desde entao toda extracao com provider=anthropic falhava com 404.
+// O ID e exatamente este, sem sufixo de data.
+//
+// Nesta chamada nao mandamos temperature: o Sonnet 5.5 recusa com 400.
+// O pensamento fica desligado (between_tools), que e o comportamento que o
+// Sonnet 4.5 tinha aqui: uma leitura de PDF para JSON, sem ferramentas, e
+// sem pensamento o limite de max_tokens fica todo para o JSON.
+const CLAUDE_MODEL = 'claude-sonnet-5-5';
 const LLM_PROVIDER = 'gemini';
 const VALID_START_STATUSES = new Set(['rascunho', 'aguardando_extracao']);
 
@@ -492,6 +497,10 @@ Deno.serve(async (req: Request) => {
     }
     if (resultText === null && providerEscolhido === 'anthropic' && anthropicApiKey) {
       // Caminho B: Anthropic API direta (consome créditos console.anthropic.com)
+      // Falha aqui NAO derruba a extracao: cai pro Gemini, igual ao proxy.
+      // Antes, um modelo aposentado (404) matava a extracao inteira mesmo
+      // com o Gemini disponivel logo abaixo.
+      try {
       const claudeUserContent: ClaudeContent[] = [];
       if (introMultiArquivo) claudeUserContent.push({ type: 'text', text: introMultiArquivo });
       for (const pdf of pdfsBase64) {
@@ -510,12 +519,24 @@ Deno.serve(async (req: Request) => {
         systemPrompt: SYSTEM_PROMPT,
         userContent: claudeUserContent,
         maxTokens: 16000,
-        temperature: 0.1,
+        thinking: { type: 'between_tools' },
+        effort: 'high',
+        fallbacks: 'default',
         admin,
         callerUserId: user.id,
         licitacaoId,
         traceId,
       });
+      if (r.stopReason === 'max_tokens') {
+        // Mesmo padrao que ja pegamos no Gemini: resposta cortada no meio e
+        // a recuperacao "truncate-to-last-valid" salva so o comeco da
+        // planilha. Nao e sucesso; o orcamentista precisa saber.
+        extracaoWarnings.push(
+          `A resposta do Claude foi cortada no limite de ${16000} tokens: a planilha ` +
+          `pode estar INCOMPLETA. Confira o ultimo item extraido contra o PDF, ou ` +
+          `refaca a extracao com o Gemini, que continua de onde parou.`,
+        );
+      }
       resultText = r.text;
       resultUsage = {
         promptTokenCount: r.usage.input_tokens ?? 0,
@@ -524,6 +545,18 @@ Deno.serve(async (req: Request) => {
       resultCustoUsd = r.estimatedCostUsd;
       providerUsado = 'anthropic';
       modeloUsado = CLAUDE_MODEL;
+      } catch (claudeErr) {
+        const msg = claudeErr instanceof Error ? claudeErr.message : String(claudeErr);
+        const det = claudeErr instanceof ClaudeError && claudeErr.details
+          ? ` ${JSON.stringify(claudeErr.details).slice(0, 200)}`
+          : '';
+        console.error(`[extracao-edital] Claude API falhou, caindo pro Gemini: ${msg}${det}`);
+        extracaoWarnings.push(
+          `Claude API (${CLAUDE_MODEL}) falhou: ${msg}${det}. ` +
+          `A extração seguiu pelo Gemini.`,
+        );
+        resultText = null;
+      }
     }
     if (resultText === null) {
       // Último recurso (e caminho normal quando provider='gemini').
