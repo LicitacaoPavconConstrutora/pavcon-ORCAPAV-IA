@@ -27,7 +27,15 @@ import { errorResponse, jsonResponse } from '../_shared/json.ts';
 import { getServiceRoleClient, requireAuthenticatedUser } from '../_shared/supabase.ts';
 
 const ANTHROPIC_API = 'https://api.anthropic.com/v1/messages';
-const MODEL = 'claude-sonnet-4-5-20250929';
+// Sonnet 5.5. O Sonnet 4.5 (claude-sonnet-4-5-20250929) foi aposentado pela
+// Anthropic em 30/11/2026 e passou a responder 404. ID exato, sem data.
+const MODEL = 'claude-sonnet-5-5';
+// Chat: esforco baixo. Nos niveis acima o modelo pensa antes de quase toda
+// resposta, o que so atrasa a primeira palavra numa conversa.
+const EFFORT = 'low';
+// O pensamento conta dentro de max_tokens. Com os 2048 de antes, uma rodada
+// que pensasse um pouco mais podia acabar sem texto nenhum.
+const MAX_TOKENS = 16000;
 const MAX_TOOL_LOOPS = 8;
 
 interface ChatMessage {
@@ -396,11 +404,14 @@ async function chatViaAnthropicAPI(args: {
       headers: {
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'server-side-fallback-2026-07-01',
         'content-type': 'application/json',
       },
       body: JSON.stringify({
         model: MODEL,
-        max_tokens: 2048,
+        max_tokens: MAX_TOKENS,
+        output_config: { effort: EFFORT },
+        fallbacks: 'default',
         system: SYSTEM_PROMPT,
         tools: TOOLS,
         messages,
@@ -413,7 +424,21 @@ async function chatViaAnthropicAPI(args: {
     const data = await resp.json();
     tokensIn += data.usage?.input_tokens ?? 0;
     tokensOut += data.usage?.output_tokens ?? 0;
+    // Devolve o conteudo INTEIRO, sem filtrar: os blocos `thinking` (e
+    // `fallback`) precisam voltar intactos na proxima rodada do loop.
     messages.push({ role: 'assistant', content: data.content });
+
+    if (data.stop_reason === 'refusal') {
+      return jsonResponse({
+        ok: false,
+        resposta: 'O Cláudio não pôde responder a esse pedido (recusa do modelo). Reformule a pergunta.',
+        acoes_executadas: acoesExecutadas,
+        tokens_in: tokensIn,
+        tokens_out: tokensOut,
+        loops: loop + 1,
+        via: 'anthropic-api',
+      });
+    }
 
     if (data.stop_reason !== 'tool_use') {
       const text = (data.content as Array<{ type: string; text?: string }>)
