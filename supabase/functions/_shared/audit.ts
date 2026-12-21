@@ -32,7 +32,15 @@ const SECRET_KEYS = new Set([
   'senha',
   'api_key',
   'authorization',
+  'cookie',
+  'cookie_header',
+  'x-api-key',
+  'access_token',
+  'refresh_token',
 ]);
+
+// Senhas nunca têm nenhum caractere registrado (antes ficavam os 4 últimos).
+const NUNCA_PARCIAL = new Set(['password', 'senha']);
 
 export function maskSecrets<T>(payload: T): T {
   if (payload == null) return payload;
@@ -43,7 +51,7 @@ export function maskSecrets<T>(payload: T): T {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
       if (SECRET_KEYS.has(k.toLowerCase())) {
-        out[k] = typeof v === 'string' && v.length > 8
+        out[k] = typeof v === 'string' && v.length > 8 && !NUNCA_PARCIAL.has(k.toLowerCase())
           ? `***${v.slice(-4)}`
           : '***';
       } else {

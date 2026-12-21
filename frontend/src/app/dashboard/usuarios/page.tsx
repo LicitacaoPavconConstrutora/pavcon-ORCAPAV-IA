@@ -1,9 +1,10 @@
 import Link from 'next/link';
-import { requireAdmin, isAdmin } from '@/lib/auth';
+import { requireAdmin, PAPEIS } from '@/lib/auth';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { formatDate } from '@/lib/utils';
 import { CreateUserForm } from './create-form';
 import { RowActions } from './row-actions';
+import { PapelSelect } from './papel-select';
 
 export const metadata = { title: 'Usuários — OrçaPav AI' };
 export const dynamic = 'force-dynamic';
@@ -27,6 +28,8 @@ export default async function UsuariosPage({
     perPage: 200,
   });
   const users = data?.users ?? [];
+  const { data: perfis } = await admin.from('profiles').select('id, role, ativo');
+  const perfilPorId = new Map((perfis ?? []).map((p) => [p.id as string, p]));
 
   return (
     <div className="min-h-screen">
@@ -105,7 +108,7 @@ export default async function UsuariosPage({
               <tbody className="divide-y divide-zinc-200">
                 {users.map((u) => {
                   const isMe = u.id === me.id;
-                  const userIsAdmin = isAdmin(u.email);
+                  const perfil = perfilPorId.get(u.id);
                   return (
                     <tr key={u.id} className="hover:bg-zinc-50">
                       <td className="px-4 py-3 align-top">
@@ -119,12 +122,16 @@ export default async function UsuariosPage({
                         )}
                       </td>
                       <td className="px-4 py-3 align-top">
-                        {userIsAdmin ? (
-                          <span className="inline-flex items-center rounded-full bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800">
-                            admin
-                          </span>
+                        {perfil ? (
+                          <PapelSelect
+                            userId={u.id}
+                            papel={String(perfil.role)}
+                            ativo={perfil.ativo === true}
+                            papeis={PAPEIS}
+                            isMe={isMe}
+                          />
                         ) : (
-                          <span className="text-xs text-zinc-500">comum</span>
+                          <span className="text-xs text-zinc-500">sem perfil</span>
                         )}
                       </td>
                       <td className="px-4 py-3 align-top text-zinc-500">

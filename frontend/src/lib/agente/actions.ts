@@ -4,6 +4,18 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { createClient } from '@/lib/supabase/server';
 import { revalidatePath } from 'next/cache';
 import { type ContextoAnalise, type Diagnostico, rodarAnalise } from './detectores';
+import { exigirEdicaoLicitacao, exigirPapel, PAPEIS_EDITORES } from '@/lib/auth';
+
+// Autorização: perfil ativo e editor da licitação (dono ou admin). As
+// Server Actions usam o service-role, então a checagem tem que ser aqui.
+async function negarEdicao(licitacaoId: string): Promise<string | null> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Sem permissão.';
+  }
+}
 
 interface DiagnosticoPersistido extends Diagnostico {
   id: number;
@@ -19,6 +31,8 @@ interface DiagnosticoPersistido extends Diagnostico {
 export async function analisarLicitacao(
   licitacaoId: string,
 ): Promise<{ ok?: boolean; error?: string; diagnosticos?: DiagnosticoPersistido[] }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -230,6 +244,11 @@ export async function marcarResolvido(
   diagnosticoId: number,
   comoAprendizado = false,
 ): Promise<{ ok?: boolean; error?: string }> {
+  try {
+    await exigirPapel(PAPEIS_EDITORES);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -268,6 +287,11 @@ export async function marcarResolvido(
 export async function ignorarDiagnostico(
   diagnosticoId: number,
 ): Promise<{ ok?: boolean; error?: string }> {
+  try {
+    await exigirPapel(PAPEIS_EDITORES);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };

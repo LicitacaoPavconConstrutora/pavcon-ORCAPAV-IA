@@ -4,6 +4,18 @@ import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { env } from '@/lib/env';
 import { revalidatePath } from 'next/cache';
+import { exigirEdicaoLicitacao } from '@/lib/auth';
+
+// Autorização: perfil ativo e editor da licitação (dono ou admin). As
+// Server Actions usam o service-role, então a checagem tem que ser aqui.
+async function negarEdicao(licitacaoId: string): Promise<string | null> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Sem permissão.';
+  }
+}
 
 export interface ChatMensagem {
   role: 'user' | 'assistant';
@@ -32,6 +44,8 @@ export async function chatComClaudio(
   historico: ChatMensagem[],
   novaPergunta: string,
 ): Promise<ChatResultado> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -135,6 +149,8 @@ export async function dispararAgenteOrcapav(licitacaoId: string): Promise<ChatRe
     total_aplicados?: number;
   }>;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -205,6 +221,8 @@ async function autoCorrigirComGemini(licitacaoId: string): Promise<ChatResultado
 export async function autoCorrigirComIA(
   licitacaoId: string,
 ): Promise<ChatResultado> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const prompt = `Tarefa: AUTO-CORREÇÃO TOTAL desta licitação.
 
 Você é o OrçaPav AI rodando em modo autônomo. Sua missão:

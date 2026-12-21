@@ -542,6 +542,139 @@ export async function ajustarValor(
   );
 }
 
+/** Resultado cru de um POST de formulário, sem interpretar o status. */
+export interface RespostaForm {
+  status: number;
+  location: string | null;
+  texto: string;
+}
+
+async function postFormCru(
+  ctx: OpContext,
+  path: string,
+  formData: Record<string, string>,
+  endpointLabel: string,
+): Promise<RespostaForm> {
+  const url = path.startsWith('http') ? path : `${BASE}${path}`;
+  const startedAt = Date.now();
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Cookie: ctx.session.cookie_header,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Accept: 'text/html,application/xhtml+xml',
+      Origin: BASE,
+      Referer: `${BASE}/orc/orcamentos`,
+      'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+    },
+    body: new URLSearchParams({ utf8: '✓', authenticity_token: ctx.csrfToken, ...formData }).toString(),
+    redirect: 'manual',
+  });
+  const texto = await response.text();
+  const location = response.headers.get('location');
+  await logIntegration(ctx.admin, {
+    user_id: ctx.callerUserId,
+    licitacao_id: ctx.licitacaoId ?? null,
+    provider: 'orcafascio',
+    endpoint: url,
+    metodo_http: 'POST',
+    request_payload: { operacao: endpointLabel, field_names: Object.keys(formData) },
+    response_status: response.status,
+    response_payload: { location, raw: texto.slice(0, 500) },
+    duracao_ms: Date.now() - startedAt,
+    trace_id: ctx.traceId ?? null,
+  });
+  return { status: response.status, location, texto };
+}
+
+/**
+ * "Ajustar valor" com checagem estrita. O Rails do Orçafascio responde 302
+ * quando o ajuste é aplicado; 200 com HTML significa que ele devolveu o
+ * formulário (ajuste NÃO aplicado), e 302 para /login é sessão expirada.
+ * Lança erro em qualquer caso diferente do 302 de sucesso.
+ */
+export async function ajustarValorEstrito(
+  ctx: OpContext,
+  budgetId: string,
+  valorFinal: number,
+): Promise<RespostaForm> {
+  const r = await postFormCru(
+    ctx,
+    `/v2023/orc/orcamentos/${budgetId}/ajustar_valor_passo_2`,
+    { final_price: valorFinal.toFixed(2) },
+    'ajustarValor',
+  );
+  const loc = r.location ?? '';
+  if ((r.status === 302 || r.status === 303) && !loc.includes('/login')) return r;
+  const motivo = loc.includes('/login')
+    ? 'sessão do Orçafascio expirou durante o ajuste'
+    : r.status === 200
+      ? 'o Orçafascio devolveu a página do formulário em vez de aplicar o ajuste'
+      : `o Orçafascio respondeu ${r.status}`;
+  throw new OrcafascioV2023Error(
+    r.status,
+    `Ajustar valor não foi aplicado: ${motivo}.`,
+    { location: r.location, trecho: r.texto.slice(0, 300) },
+    `/v2023/orc/orcamentos/${budgetId}/ajustar_valor_passo_2`,
+  );
+}
+
+export interface VerificacaoBudget {
+  ok: boolean;
+  /** URL final (depois dos redirects) que abriu com 200 e contém o id. */
+  url_final: string | null;
+  passos: Array<{ url: string; status: number; location: string | null }>;
+  motivo?: string;
+}
+
+/**
+ * Confere que o orçamento abre de verdade, como o navegador do usuário
+ * abriria: segue até 5 redirects, exige 200 no fim, rejeita /login e exige
+ * que a página contenha o próprio budget_id. 3xx sozinho NÃO conta como OK
+ * (era isso que deixava passar o link que dava 404).
+ */
+export async function verificarBudgetAbre(
+  ctx: OpContext,
+  budgetId: string,
+  urls: string[] = [`/orc/orcamentos/${budgetId}`, `/v2023/orc/orcamentos/${budgetId}`],
+): Promise<VerificacaoBudget> {
+  const passos: VerificacaoBudget['passos'] = [];
+  let ultimoMotivo = 'nenhuma URL respondeu';
+  for (const inicial of urls) {
+    let url = inicial.startsWith('http') ? inicial : `${BASE}${inicial}`;
+    for (let salto = 0; salto < 5; salto++) {
+      let resp: Response;
+      try {
+        resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Cookie: ctx.session.cookie_header,
+            'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+          redirect: 'manual',
+        });
+      } catch (e) {
+        ultimoMotivo = `falha de rede: ${e instanceof Error ? e.message : String(e)}`;
+        break;
+      }
+      const location = resp.headers.get('location');
+      passos.push({ url, status: resp.status, location });
+      if (resp.status >= 300 && resp.status < 400 && location) {
+        await resp.body?.cancel();
+        if (location.includes('/login')) { ultimoMotivo = 'redirecionou para o login'; break; }
+        url = new URL(location, url).toString();
+        continue;
+      }
+      const html = await resp.text();
+      if (resp.status !== 200) { ultimoMotivo = `respondeu ${resp.status}`; break; }
+      if (!html.includes(budgetId)) { ultimoMotivo = 'página abriu mas não é deste orçamento'; break; }
+      return { ok: true, url_final: url, passos };
+    }
+  }
+  return { ok: false, url_final: null, passos, motivo: ultimoMotivo };
+}
+
 /** Gera UUID v4 — usado pra preencher base_id de itens novos */
 export function uuidv4(): string {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {

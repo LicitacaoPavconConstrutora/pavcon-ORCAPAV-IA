@@ -12,7 +12,22 @@ type AnyClient = SupabaseClient<any, 'public', any>;
 
 let adminClient: AnyClient | null = null;
 
-export function createAdminClient(): AnyClient {
+/**
+ * Sem argumentos: cliente compartilhado. Com `ator` (id do usuário que pediu a
+ * operação): cliente novo com os headers x-pavcon-ator / x-pavcon-trace, que
+ * os triggers de auditoria (orcamento_eventos) gravam como autor da mudança.
+ */
+export function createAdminClient(ator?: string | null, traceId?: string | null): AnyClient {
+  if (ator || traceId) {
+    const headers: Record<string, string> = {};
+    if (ator) headers['x-pavcon-ator'] = ator;
+    if (traceId) headers['x-pavcon-trace'] = traceId;
+    return createClient(
+      env.NEXT_PUBLIC_SUPABASE_URL,
+      env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { autoRefreshToken: false, persistSession: false }, global: { headers } },
+    ) as AnyClient;
+  }
   if (adminClient) return adminClient;
   adminClient = createClient(
     env.NEXT_PUBLIC_SUPABASE_URL,

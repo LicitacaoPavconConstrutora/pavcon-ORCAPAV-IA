@@ -21,9 +21,18 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   );
 }
 
-export function getServiceRoleClient(): SupabaseClient {
+/**
+ * Cliente service-role. Passe `ator` (id do usuário que pediu a operação) e
+ * `traceId`: vão nos headers x-pavcon-ator / x-pavcon-trace, que os triggers
+ * de auditoria (orcamento_eventos) gravam como autor da mudança.
+ */
+export function getServiceRoleClient(ator?: string | null, traceId?: string | null): SupabaseClient {
+  const headers: Record<string, string> = {};
+  if (ator) headers['x-pavcon-ator'] = ator;
+  if (traceId) headers['x-pavcon-trace'] = traceId;
   return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
     auth: { autoRefreshToken: false, persistSession: false },
+    global: { headers },
   });
 }
 
@@ -45,6 +54,51 @@ export async function requireAuthenticatedUser(req: Request) {
     throw new HttpError(401, 'Não autenticado');
   }
   return user;
+}
+
+export type PapelUsuario = 'admin' | 'orcamentista' | 'aprovador' | 'visualizador';
+
+export interface UsuarioAtivo {
+  id: string;
+  email: string | null;
+  role: PapelUsuario;
+}
+
+/**
+ * Exige usuário autenticado, com perfil ativo e (opcional) um dos papéis.
+ * O papel vem de `profiles.role`, nunca do corpo da requisição.
+ */
+export async function requireActiveUser(
+  req: Request,
+  papeis?: PapelUsuario[],
+): Promise<UsuarioAtivo> {
+  const user = await requireAuthenticatedUser(req);
+  const admin = getServiceRoleClient();
+  const { data: perfil, error } = await admin
+    .from('profiles')
+    .select('role, ativo')
+    .eq('id', user.id)
+    .maybeSingle();
+  if (error || !perfil) throw new HttpError(403, 'Perfil não encontrado.');
+  if (!perfil.ativo) throw new HttpError(403, 'Usuário inativo.');
+  const role = String(perfil.role) as PapelUsuario;
+  if (papeis && !papeis.includes(role)) {
+    throw new HttpError(403, 'Seu perfil não tem permissão para esta operação.');
+  }
+  return { id: user.id, email: user.email ?? null, role };
+}
+
+/**
+ * Editor (admin/orcamentista) só mexe na licitação que criou; admin em todas.
+ * Espelha a policy de UPDATE de `licitacoes`.
+ */
+export function assertPodeEditarLicitacao(
+  usuario: UsuarioAtivo,
+  licitacao: { criado_por?: string | null },
+): void {
+  if (usuario.role === 'admin') return;
+  if (usuario.role === 'orcamentista' && licitacao.criado_por === usuario.id) return;
+  throw new HttpError(403, 'Você não tem permissão para alterar esta licitação.');
 }
 
 export class HttpError extends Error {

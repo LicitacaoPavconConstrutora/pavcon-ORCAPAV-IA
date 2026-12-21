@@ -17,15 +17,17 @@
 import { handleCorsPreflight } from '../_shared/cors.ts';
 import { errorResponse, jsonResponse } from '../_shared/json.ts';
 import {
+  assertPodeEditarLicitacao,
   getServiceRoleClient,
-  requireAuthenticatedUser,
+  HttpError,
+  requireActiveUser,
 } from '../_shared/supabase.ts';
 import {
   authenticateOrcafascioWeb,
   OrcafascioWebError,
 } from '../_shared/orcafascio-web.ts';
 import {
-  ajustarValor,
+  ajustarValorEstrito,
   createContext,
   OrcafascioV2023Error,
 } from '../_shared/orcafascio-web-v2023.ts';
@@ -55,19 +57,36 @@ Deno.serve(async (req: Request) => {
     return errorResponse(400, `valor_total_alvo inválido: ${valorAlvo}`);
   }
 
-  const traceId = body.trace_id ?? crypto.randomUUID();
-  const admin = getServiceRoleClient();
+  const traceId = crypto.randomUUID();
+  let admin = getServiceRoleClient(null, traceId);
 
   try {
-    const user = await requireAuthenticatedUser(req);
+    // Muda o preço de todos os itens do orçamento base: só administrador.
+    const user = await requireActiveUser(req, ['admin']);
+    admin = getServiceRoleClient(user.id, traceId);
 
     // ---- 1) Carrega licitação + budget_id ----------------------------------
     const { data: lic, error: licErr } = await admin
       .from('licitacoes')
-      .select('id, status, titulo, orcafascio_orcamento_base_id')
+      .select('id, status, titulo, criado_por, orcafascio_orcamento_base_id')
       .eq('id', licitacaoId)
       .maybeSingle();
-    if (licErr || !lic) return errorResponse(404, 'Licitação não encontrada.', licErr?.message);
+    if (licErr || !lic) return errorResponse(404, 'Licitação não encontrada.');
+    assertPodeEditarLicitacao(user, lic);
+    if (lic.status !== 'fase1_concluida') {
+      return errorResponse(409, `Só é possível ajustar o orçamento base antes da aprovação (status atual: "${lic.status}").`);
+    }
+
+    // O total do orçamento base nunca passa do total do edital.
+    const { data: comps } = await admin
+      .from('composicoes_extraidas')
+      .select('preco_total')
+      .eq('licitacao_id', licitacaoId)
+      .eq('tipo_linha', 'servico');
+    const totalEdital = Math.round((comps ?? []).reduce((s, c) => s + Number(c.preco_total ?? 0), 0) * 100) / 100;
+    if ((valorAlvo as number) > totalEdital + 0.005) {
+      return errorResponse(422, `Valor alvo (R$ ${(valorAlvo as number).toFixed(2)}) acima do total do edital (R$ ${totalEdital.toFixed(2)}).`);
+    }
 
     const budgetId = lic.orcafascio_orcamento_base_id;
     if (!budgetId) {
@@ -94,7 +113,16 @@ Deno.serve(async (req: Request) => {
     );
 
     // ---- 3) Aplica ajustarValor --------------------------------------------
-    await ajustarValor(ctx, budgetId, valorAlvo as number);
+    await ajustarValorEstrito(ctx, budgetId, valorAlvo as number);
+    await admin.rpc('registrar_evento_orcamento', {
+      p_licitacao_id: licitacaoId,
+      p_acao: 'forcar_total_orcamento_base',
+      p_usuario_id: user.id,
+      p_valor_anterior: null,
+      p_valor_novo: { valor_total_alvo: valorAlvo, budget_id: budgetId },
+      p_motivo: null,
+      p_trace_id: traceId,
+    });
 
     return jsonResponse({
       ok: true,
@@ -113,7 +141,10 @@ Deno.serve(async (req: Request) => {
     if (err instanceof OrcafascioV2023Error) {
       return errorResponse(502, `ajustarValor falhou: ${err.message}`, err.details);
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    return errorResponse(500, `Erro inesperado: ${msg}`);
+    if (err instanceof HttpError) {
+      return errorResponse(err.status, err.message, { trace_id: traceId });
+    }
+    console.error(`[ajustar-total] trace=${traceId}`, err);
+    return errorResponse(500, 'Erro interno ao ajustar o total.', { trace_id: traceId });
   }
 });

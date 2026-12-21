@@ -1,7 +1,7 @@
 import { createClient } from '@/lib/supabase/server';
 import { signOut } from '../login/actions';
 import { formatBRL, formatDate, statusColor, statusLabel } from '@/lib/utils';
-import { isAdmin } from '@/lib/auth';
+import { getUsuarioAtual } from '@/lib/auth';
 import { RowActions } from './row-actions';
 import Link from 'next/link';
 import Image from 'next/image';
@@ -40,7 +40,8 @@ export default async function DashboardPage({
   const params = await searchParams;
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
-  const userIsAdmin = isAdmin(user?.email);
+  const usuarioAtual = await getUsuarioAtual();
+  const userIsAdmin = usuarioAtual?.ativo === true && usuarioAtual.role === 'admin';
 
   const { data: licitacoes, error } = await supabase
     .from('vw_dashboard_licitacoes')

@@ -1,4 +1,5 @@
 import { createClient } from '@/lib/supabase/server';
+import { getUsuarioAtual } from '@/lib/auth';
 import { formatBRL, formatDate, statusColor, statusLabel } from '@/lib/utils';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
@@ -50,6 +51,24 @@ export default async function LicitacaoDetailPage({
   if (!licResp.data) notFound();
 
   const licitacao = licResp.data;
+  const [usuarioAtual, propostasResp, revisaoResp] = await Promise.all([
+    getUsuarioAtual(),
+    supabase
+      .from('orcamento_propostas')
+      .select('id, status, budget_id, valor_calculado, valor_aplicado, total_edital, desconto_percentual, metodo, criado_por, criado_em, detalhe')
+      .eq('licitacao_id', id)
+      .order('criado_em', { ascending: false })
+      .limit(1),
+    supabase
+      .from('orcamento_revisoes')
+      .select('numero, aprovada_por, aprovada_em, valor_proposta, hash_sha256, status')
+      .eq('licitacao_id', id)
+      .eq('status', 'aprovada')
+      .order('numero', { ascending: false })
+      .limit(1),
+  ]);
+  const ultimaProposta = propostasResp.data?.[0] ?? null;
+  const revisaoAprovada = revisaoResp.data?.[0] ?? null;
   const arquivos = arqResp.data ?? [];
   const extracoes = extrResp.data ?? [];
   const ultimaExtracao = extracoes[0];
@@ -238,17 +257,13 @@ export default async function LicitacaoDetailPage({
           licitacaoId={licitacao.id}
           status={licitacao.status}
           /*
-           * BDI: prioriza o campo bdi_referencia_edital (preenchido manualmente).
-           * Senão, calcula a partir do total_com_bdi / total_sem_bdi extraído
-           * (mesmo cálculo da seção "Total do orçamento" acima). Antes caía
-           * num fallback hardcoded 22%, que dava divergência visível pro
-           * orçamentista (ex.: edital com BDI real 28,35% mostrava 22% no
-           * painel de Proposta Readequada — confusão sobre qual BDI vale).
+           * BDI: campo bdi_referencia_edital; senão, o implícito na extração
+           * (total com BDI ÷ total sem BDI). Sem nenhum dos dois fica null e o
+           * painel pede o BDI — nada de valor inventado.
            */
-          bdiEdital={Number(
-            licitacao.bdi_referencia_edital ??
-              (totalSemBdi > 0 ? (totalBdi / totalSemBdi) * 100 : 22),
-          )}
+          bdiEdital={licitacao.bdi_referencia_edital != null
+            ? Number(licitacao.bdi_referencia_edital)
+            : totalSemBdi > 0 ? (totalBdi / totalSemBdi) * 100 : null}
           totalEdital={totalComBdi}
           orcamentoBaseId={licitacao.orcafascio_orcamento_base_id ?? null}
           proposta={{
@@ -256,6 +271,25 @@ export default async function LicitacaoDetailPage({
             valor_proposta_pavcon: licitacao.valor_proposta_pavcon,
             orcafascio_proposta_budget_id: licitacao.orcafascio_proposta_budget_id,
           }}
+          usuario={usuarioAtual ? { id: usuarioAtual.id, role: usuarioAtual.role } : null}
+          criadoPor={licitacao.criado_por ?? null}
+          revisaoNumero={licitacao.revisao_numero ?? 1}
+          ultimaProposta={ultimaProposta ? {
+            status: ultimaProposta.status,
+            budget_id: ultimaProposta.budget_id,
+            valor_aplicado: ultimaProposta.valor_aplicado != null ? Number(ultimaProposta.valor_aplicado) : null,
+            valor_calculado: Number(ultimaProposta.valor_calculado),
+            criado_por: ultimaProposta.criado_por,
+            criado_em: ultimaProposta.criado_em,
+            url_final: (ultimaProposta.detalhe as { url_final?: string } | null)?.url_final ?? null,
+            motivo_falha: (ultimaProposta.detalhe as { motivo?: string } | null)?.motivo ?? null,
+          } : null}
+          revisaoAprovada={revisaoAprovada ? {
+            numero: revisaoAprovada.numero,
+            aprovada_em: revisaoAprovada.aprovada_em,
+            valor_proposta: Number(revisaoAprovada.valor_proposta),
+            hash: revisaoAprovada.hash_sha256,
+          } : null}
         />
 
         <StatusActions licitacaoId={licitacao.id} status={licitacao.status} />

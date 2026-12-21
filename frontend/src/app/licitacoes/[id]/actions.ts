@@ -3,6 +3,25 @@
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { revalidatePath } from 'next/cache';
+import { exigirEdicaoLicitacao, exigirPapel } from '@/lib/auth';
+import {
+  calcularPropostaItens,
+  celulaCsv,
+  type ItemCalculo,
+  type ItemResultado,
+  type ResultadoCalculo,
+} from '@/lib/calculo-proposta';
+
+// Autorização: perfil ativo e editor da licitação (dono ou admin). As
+// Server Actions usam o service-role, então a checagem tem que ser aqui.
+async function negarEdicao(licitacaoId: string): Promise<string | null> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Sem permissão.';
+  }
+}
 
 interface ActionResult {
   ok?: boolean;
@@ -35,6 +54,8 @@ export async function otimizarPdfs(
   total_depois_bytes?: number;
   total_reducao_pct?: number;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -94,6 +115,8 @@ export async function classificarPaginasPdf(
   total_paginas_descartaveis?: number;
   total_reducao_estimada_pct?: number;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -149,6 +172,8 @@ export async function cortarPaginasPdf(
   }>;
   total_reducao_pct?: number;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -190,6 +215,8 @@ export async function startExtraction(
   _arquivoId: string | null,
   provider: 'gemini' | 'anthropic' = 'gemini',
 ): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const {
     data: { session },
@@ -228,6 +255,8 @@ export async function saveExtractionEdits(
   extracaoId: string,
   jsonCorrigido: { cabecalho: Record<string, unknown>; itens: ExtractedItem[] },
 ): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -370,6 +399,8 @@ export async function saveExtractionEdits(
 export async function approveExtraction(
   licitacaoId: string,
 ): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   // Transição: aguardando_revisao_humana → criando_composicoes_edital
   // (é o próximo estado válido segundo a state machine)
@@ -591,6 +622,8 @@ export async function importarExtracaoManual(
   jsonText: string,
   source: 'notebooklm' | 'claude_code' | 'outro',
 ): Promise<ImportarManualResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const t0 = Date.now();
   try {
   console.log('[importar] start', { licitacaoId, source, jsonLen: jsonText.length });
@@ -927,6 +960,8 @@ export async function cadastrarNoOrcafascio(
   itens_adicionados?: number;
   warnings?: string[];
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -1000,6 +1035,8 @@ export async function cadastrarOrcamentoCompleto(
     warnings?: string[];
   };
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -1122,44 +1159,15 @@ export async function cadastrarOrcamentoCompleto(
 //   - SINAPI/SICRO/etc: estimado por banco via tabela hardcoded (próx iter:
 //     buscar do Orçafascio). % conservador defensável em primeira aproximação.
 
-const PCT_MO_DEFAULT_POR_BANCO: Record<string, number> = {
-  // Aproximações públicas — em obras civis típicas. Ajustar por edital.
-  SINAPI: 27,
-  SICRO: 15,
-  SICRO3: 15,
-  SEINFRA: 25,
-  ORSE: 25,
-  SBC: 25,
-  SETOP: 22,
-  EMBASA: 25,
-  OUTRA: 25,
-};
+// Fórmula e arredondamento: ver src/lib/calculo-proposta.ts (cópia idêntica de
+// supabase/functions/_shared/calculo-proposta.ts, a mesma usada pela Edge
+// Function que cadastra a proposta). Este arquivo NÃO calcula nada por conta
+// própria: o valor mostrado aqui é o mesmo que o servidor vai aplicar.
 
-interface PropostaItem {
-  item_codigo: string;
-  descricao: string;
-  fonte: string | null;
-  codigo: string | null;
-  quantidade: number;
-  unidade: string | null;
-  pu_edital_sem_bdi: number;
-  pu_edital_com_bdi: number;
-  total_edital: number;
-  custo_mo_item: number;
-  custo_outros_item: number;
-  pct_mo: number;
-  pu_proposta_sem_bdi: number;
-  pu_proposta_com_bdi: number;
-  total_proposta: number;
-  desconto_efetivo_item_pct: number;
-  metodo_mo: 'exato_propria' | 'estimado_banco' | 'sem_mo';
-  obs: string;
-}
-
-interface PropostaResult {
+export interface PropostaResult extends Partial<ResultadoCalculo> {
   ok?: boolean;
   error?: string;
-  bdi_edital: number;
+  bdi_edital: number | null;
   desconto_solicitado_pct: number;
   total_edital_com_bdi: number;
   total_proposta_com_bdi: number;
@@ -1167,18 +1175,91 @@ interface PropostaResult {
   desconto_efetivo_global_pct: number;
   custo_mo_preservado: number;
   custo_outros_descontavel: number;
-  itens: PropostaItem[];
+  itens: ItemResultado[];
   alertas: string[];
+  requer_aceite_mo_estimada?: boolean;
+  itens_mo_estimada?: number;
 }
 
-// Calcula a proposta sem cadastrar no Orçafascio. Pode ser chamado várias
-// vezes pra ajustar o desconto e ver o impacto antes de gerar.
+async function carregarItensProposta(licitacaoId: string): Promise<
+  { error: string } | { bdi: number; itens: ItemCalculo[] }
+> {
+  const admin = createAdminClient();
+  const { data: lic } = await admin
+    .from('licitacoes')
+    .select('id, bdi_referencia_edital')
+    .eq('id', licitacaoId)
+    .maybeSingle();
+  if (!lic) return { error: 'Licitação não encontrada.' };
+
+  let bdi: number | null = lic.bdi_referencia_edital != null ? Number(lic.bdi_referencia_edital) : null;
+  if (bdi == null) {
+    const { data: extr } = await admin
+      .from('extracoes_ocr')
+      .select('json_corrigido, json_extraido')
+      .eq('licitacao_id', licitacaoId)
+      .in('status', ['sucesso', 'revisada_humano'])
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const cab = ((extr?.json_corrigido ?? extr?.json_extraido) as
+      { cabecalho?: { bdi_percentual?: number | string } } | null)?.cabecalho;
+    if (cab?.bdi_percentual != null && cab.bdi_percentual !== '') bdi = Number(cab.bdi_percentual);
+  }
+  if (bdi == null || !Number.isFinite(bdi)) {
+    return { error: 'BDI do edital não informado. Preencha o BDI na revisão da extração.' };
+  }
+
+  const { data: comps } = await admin
+    .from('composicoes_extraidas')
+    .select('id, item_codigo, descricao, fonte, codigo, quantidade, unidade, preco_unitario_sem_bdi, preco_unitario_com_bdi, ordem')
+    .eq('licitacao_id', licitacaoId)
+    .eq('tipo_linha', 'servico')
+    .order('ordem', { ascending: true });
+  if (!comps || comps.length === 0) return { error: 'Nenhuma composição extraída.' };
+
+  const propriaIds = comps
+    .filter((c) => String(c.fonte ?? '').toUpperCase() === 'PROPRIA')
+    .map((c) => c.id as string);
+  const subs = new Map<string, NonNullable<ItemCalculo['subitens']>>();
+  if (propriaIds.length > 0) {
+    const { data } = await admin
+      .from('composicao_propria_itens')
+      .select('composicao_extraida_id, classe, unidade, descricao, coeficiente, preco_unitario')
+      .in('composicao_extraida_id', propriaIds);
+    for (const s of data ?? []) {
+      const k = s.composicao_extraida_id as string;
+      if (!subs.has(k)) subs.set(k, []);
+      subs.get(k)!.push(s);
+    }
+  }
+
+  return {
+    bdi,
+    itens: comps.map((c) => ({
+      id: c.id,
+      item_codigo: c.item_codigo,
+      descricao: c.descricao,
+      fonte: c.fonte,
+      codigo: c.codigo,
+      unidade: c.unidade,
+      quantidade: c.quantidade,
+      pu_sem_bdi: c.preco_unitario_sem_bdi,
+      pu_com_bdi: c.preco_unitario_com_bdi,
+      subitens: subs.get(c.id as string) ?? [],
+    })),
+  };
+}
+
+// Simula a proposta. Não grava nada: o valor só é gravado quando a proposta
+// é cadastrada e verificada no Orçafascio (Edge Function), e só vira oficial
+// na aprovação.
 export async function calcularProposta(
   licitacaoId: string,
   descontoPercentual: number,
 ): Promise<PropostaResult> {
   const empty: PropostaResult = {
-    bdi_edital: 0,
+    bdi_edital: null,
     desconto_solicitado_pct: descontoPercentual,
     total_edital_com_bdi: 0,
     total_proposta_com_bdi: 0,
@@ -1190,246 +1271,92 @@ export async function calcularProposta(
     alertas: [],
   };
   if (!Number.isFinite(descontoPercentual) || descontoPercentual <= 0 || descontoPercentual >= 100) {
-    return { ...empty, error: 'Desconto deve ser entre 0% e 100% (exclusivo).' };
+    return { ...empty, error: 'Desconto deve ficar entre 0% e 100%.' };
+  }
+  try {
+    await exigirPapel();
+  } catch (e) {
+    return { ...empty, error: (e as Error).message };
   }
 
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { ...empty, error: 'Não autenticado.' };
+  const dados = await carregarItensProposta(licitacaoId);
+  if ('error' in dados) return { ...empty, error: dados.error };
 
-  const admin = createAdminClient();
-
-  const { data: lic } = await admin
-    .from('licitacoes')
-    .select('id, status, bdi_referencia_edital')
-    .eq('id', licitacaoId)
-    .maybeSingle();
-  if (!lic) return { ...empty, error: 'Licitação não encontrada.' };
-
-  const { data: extr } = await admin
-    .from('extracoes_ocr')
-    .select('json_corrigido, json_extraido')
-    .eq('licitacao_id', licitacaoId)
-    .in('status', ['sucesso', 'revisada_humano'])
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  const cabecalho = ((extr?.json_corrigido ?? extr?.json_extraido) as
-    { cabecalho?: { bdi_percentual?: number | string } } | null)?.cabecalho;
-  const bdiEdital = Number(cabecalho?.bdi_percentual ?? lic.bdi_referencia_edital ?? 22);
-  const bdiMul = 1 + bdiEdital / 100;
-
-  const { data: comps } = await admin
-    .from('composicoes_extraidas')
-    .select(
-      'id, item_codigo, descricao, fonte, codigo, quantidade, unidade, preco_unitario_sem_bdi, preco_unitario_com_bdi, preco_total, tipo_linha, ordem',
-    )
-    .eq('licitacao_id', licitacaoId)
-    .eq('tipo_linha', 'servico')
-    .order('ordem', { ascending: true });
-
-  if (!comps || comps.length === 0) {
-    return { ...empty, bdi_edital: bdiEdital, error: 'Nenhuma composição extraída.' };
-  }
-
-  // Pega TODOS os sub-itens das composições PROPRIA pra calcular MO exato
-  const propriaIds = comps
-    .filter((c) => c.fonte === 'PROPRIA')
-    .map((c) => c.id);
-  const subitensPorComp = new Map<string, Array<{ classe: string; coeficiente: number; preco_unitario: number | null }>>();
-  if (propriaIds.length > 0) {
-    const { data: subs } = await admin
-      .from('composicao_propria_itens')
-      .select('composicao_extraida_id, classe, coeficiente, preco_unitario')
-      .in('composicao_extraida_id', propriaIds);
-    for (const s of subs ?? []) {
-      const k = s.composicao_extraida_id as string;
-      if (!subitensPorComp.has(k)) subitensPorComp.set(k, []);
-      subitensPorComp.get(k)!.push({
-        classe: String(s.classe ?? ''),
-        coeficiente: Number(s.coeficiente ?? 0),
-        preco_unitario: s.preco_unitario != null ? Number(s.preco_unitario) : null,
-      });
-    }
-  }
-
-  const itens: PropostaItem[] = [];
-  const alertas = new Set<string>();
-  let totalEditalCom = 0;
-  let totalPropostaCom = 0;
-  let totalMOPreservado = 0;
-  let totalOutrosDescontavel = 0;
-
-  for (const c of comps) {
-    const qty = Number(c.quantidade ?? 0);
-    const puEditalSem = Number(c.preco_unitario_sem_bdi ?? 0);
-    const puEditalCom = Number(c.preco_unitario_com_bdi ?? puEditalSem * bdiMul);
-    const totalEditalItem = puEditalCom * qty;
-    totalEditalCom += totalEditalItem;
-
-    // Calcula % de mão de obra do item
-    let pctMo = 0;
-    let metodo: PropostaItem['metodo_mo'] = 'sem_mo';
-    let obs = '';
-
-    if (c.fonte === 'PROPRIA') {
-      const subs = subitensPorComp.get(c.id) ?? [];
-      const moSum = subs
-        .filter((s) => s.classe === 'MAO_DE_OBRA')
-        .reduce((s, x) => s + x.coeficiente * (x.preco_unitario ?? 0), 0);
-      // O puEditalSem deveria ser ≈ Σ(coef*pu) dos sub-itens. Se for, dá o pct
-      // exato. Senão, é melhor estimar como ratio.
-      if (puEditalSem > 0) {
-        pctMo = Math.min(100, (moSum / puEditalSem) * 100);
-        metodo = 'exato_propria';
-      } else {
-        pctMo = PCT_MO_DEFAULT_POR_BANCO.OUTRA;
-        metodo = 'estimado_banco';
-        obs = 'PU edital zerado, usei % MO default';
-      }
-    } else if (c.fonte && c.fonte in PCT_MO_DEFAULT_POR_BANCO) {
-      pctMo = PCT_MO_DEFAULT_POR_BANCO[c.fonte];
-      metodo = 'estimado_banco';
-      obs = `% MO estimado por banco ${c.fonte} (${pctMo}%) — não auditado item a item`;
-      alertas.add(
-        `Composições ${c.fonte}: % MO estimado por média do banco. Pra precisão total, buscar decomposição real no Orçafascio (próx iteração).`,
-      );
-    } else if (c.fonte) {
-      pctMo = PCT_MO_DEFAULT_POR_BANCO.OUTRA;
-      metodo = 'estimado_banco';
-      obs = `Fonte ${c.fonte} não mapeada, usei ${pctMo}% MO default`;
-      alertas.add(`Fonte "${c.fonte}" sem % MO calibrado — usado fallback ${pctMo}%.`);
-    } else {
-      // Sem fonte → assume sem MO (composição manual sem decomposição)
-      pctMo = 0;
-      metodo = 'sem_mo';
-      obs = 'Sem fonte definida — desconto aplicado integralmente';
-    }
-
-    const custoTotalSemBdi = puEditalSem * qty;
-    const custoMoItem = custoTotalSemBdi * (pctMo / 100);
-    const custoOutrosItem = custoTotalSemBdi - custoMoItem;
-    const descontoR$Item = custoOutrosItem * (descontoPercentual / 100);
-    const custoTotalPropostaSemBdi = custoTotalSemBdi - descontoR$Item;
-    const puPropostaSem = qty > 0 ? custoTotalPropostaSemBdi / qty : 0;
-    const puPropostaCom = puPropostaSem * bdiMul;
-    const totalPropostaItem = puPropostaCom * qty;
-    totalPropostaCom += totalPropostaItem;
-    totalMOPreservado += custoMoItem * bdiMul;
-    totalOutrosDescontavel += custoOutrosItem * bdiMul;
-
-    const descontoEfetivoItemPct = totalEditalItem > 0
-      ? ((totalEditalItem - totalPropostaItem) / totalEditalItem) * 100
-      : 0;
-
-    itens.push({
-      item_codigo: c.item_codigo,
-      descricao: c.descricao,
-      fonte: c.fonte,
-      codigo: c.codigo,
-      quantidade: qty,
-      unidade: c.unidade,
-      pu_edital_sem_bdi: puEditalSem,
-      pu_edital_com_bdi: puEditalCom,
-      total_edital: totalEditalItem,
-      custo_mo_item: custoMoItem * bdiMul, // com BDI pra comparar com total
-      custo_outros_item: custoOutrosItem * bdiMul,
-      pct_mo: pctMo,
-      pu_proposta_sem_bdi: puPropostaSem,
-      pu_proposta_com_bdi: puPropostaCom,
-      total_proposta: totalPropostaItem,
-      desconto_efetivo_item_pct: descontoEfetivoItemPct,
-      metodo_mo: metodo,
-      obs,
+  let r: ResultadoCalculo;
+  try {
+    r = calcularPropostaItens(dados.itens, {
+      bdiPercentual: dados.bdi,
+      descontoPercentual,
     });
+  } catch (e) {
+    return { ...empty, bdi_edital: dados.bdi, error: (e as Error).message };
   }
 
-  const economia = totalEditalCom - totalPropostaCom;
-  const descontoEfetivoGlobalPct = totalEditalCom > 0
-    ? (economia / totalEditalCom) * 100
-    : 0;
-
-  // Persiste no banco
-  await admin
-    .from('licitacoes')
-    .update({
-      desconto_percentual: descontoPercentual,
-      valor_proposta_pavcon: totalPropostaCom,
-    })
-    .eq('id', licitacaoId);
-
-  revalidatePath(`/licitacoes/${licitacaoId}`);
+  // Indicadores só de exibição (MO preservada / parcela descontável, com BDI)
+  const fatorBdi = 1 + dados.bdi / 100;
+  let mo = 0;
+  let outros = 0;
+  for (const it of r.itens) {
+    mo += it.mo_unitario * it.quantidade * fatorBdi;
+    outros += (it.pu_edital_sem_bdi - it.mo_unitario) * it.quantidade * fatorBdi;
+  }
 
   return {
+    ...r,
     ok: true,
-    bdi_edital: bdiEdital,
+    bdi_edital: dados.bdi,
     desconto_solicitado_pct: descontoPercentual,
-    total_edital_com_bdi: totalEditalCom,
-    total_proposta_com_bdi: totalPropostaCom,
-    economia,
-    desconto_efetivo_global_pct: descontoEfetivoGlobalPct,
-    custo_mo_preservado: totalMOPreservado,
-    custo_outros_descontavel: totalOutrosDescontavel,
-    itens,
-    alertas: Array.from(alertas),
+    total_edital_com_bdi: r.total_edital,
+    total_proposta_com_bdi: r.total_proposta,
+    custo_mo_preservado: Math.round(mo * 100) / 100,
+    custo_outros_descontavel: Math.round(outros * 100) / 100,
   };
 }
 
-// Cadastra a proposta no Orçafascio: clona o orçamento base + aplica ajuste de valor.
-// O valor final passado pro Orçafascio é o calculado pela nossa regra MO-aware
-// (calcularProposta), garantindo que o total respeite "desconto não incide sobre MO".
-// O Orçafascio aplica o ajuste linearmente — o total bate, mas a divisão interna
-// por item segue o ajuste deles (desconta MO proporcionalmente). Documentamos isso.
+// Cadastra a proposta no Orçafascio. Quem calcula o valor é o servidor (Edge
+// Function, mesmo módulo de cálculo); daqui só vão o desconto, o aceite da MO
+// estimada e, para admin, um valor manual com motivo.
 export async function cadastrarPropostaOrcafascio(
   licitacaoId: string,
   descontoPercentual: number,
-  /** Valor alvo direto da proposta (em reais, COM BDI). Se passado, sobrescreve
-   * o cálculo MO-aware e o Orçafascio aplica ajustarValor exatamente nesse
-   * número. Útil quando o orçamentista já sabe o valor que quer (ex: porque
-   * o cálculo Pavcon não confere com o esperado, ou ele quer testar). */
-  valorAlvoDireto?: number,
-  /** WORKAROUND do bug Orçafascio: quando true, pula a chamada ajustarValor
-   * (que corrompe o budget às vezes). Backend só copia o budget base.
-   * O user aplica desconto manualmente no Orçafascio. Mais cliques mas
-   * funciona 100%. */
-  pularAjustarValor?: boolean,
+  opcoes: {
+    aceitarMoEstimada?: boolean;
+    valorOverride?: number;
+    motivoOverride?: string;
+  } = {},
 ): Promise<{
   ok?: boolean;
   error?: string;
+  codigo?: string;
   budget_id?: string;
   budget_url?: string;
   valor_aplicado?: number;
+  valor_calculado?: number;
+  total_edital?: number;
   warnings?: string[];
+  trace_id?: string;
+  orientacao?: string | null;
 }> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
 
-  // 1) Calcula a proposta com regra MO (idempotente — pode rodar de novo).
-  // SE veio valor alvo direto, ele tem prioridade sobre o cálculo.
-  let valorPropostaFinal: number;
-  if (Number.isFinite(valorAlvoDireto) && (valorAlvoDireto as number) > 0) {
-    valorPropostaFinal = valorAlvoDireto as number;
-  } else {
-    const proposta = await calcularProposta(licitacaoId, descontoPercentual);
-    if (proposta.error) return { error: `Falha no cálculo MO: ${proposta.error}` };
-    valorPropostaFinal = (proposta as { total_proposta_com_bdi: number }).total_proposta_com_bdi;
-  }
-
-  // 2) Pega credencial WEB
-  const { data: creds } = await supabase
+  const { data: creds } = await createAdminClient()
     .from('api_credentials')
-    .select('id, metadata')
+    .select('id, metadata, escopo, owner_id')
     .eq('provider', 'orcafascio')
     .eq('ativo', true);
   const cred = (creds ?? []).find(
-    (c) => (c.metadata as { auth_type?: string } | null)?.auth_type === 'web',
+    (c) => (c.metadata as { auth_type?: string } | null)?.auth_type === 'web' &&
+      (c.escopo !== 'pessoal' || c.owner_id === session.user.id),
   );
-  if (!cred) {
-    return { error: 'Nenhuma credencial Orçafascio "web" cadastrada.' };
-  }
+  if (!cred) return { error: 'Nenhuma credencial Orçafascio "web" disponível.' };
 
-  // 3) Chama Edge Function com o valor já MO-aware
   const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/orcafascio-cadastrar-proposta`;
   const res = await fetch(url, {
     method: 'POST',
@@ -1441,38 +1368,89 @@ export async function cadastrarPropostaOrcafascio(
       licitacao_id: licitacaoId,
       credential_id: cred.id,
       desconto_percentual: descontoPercentual,
-      valor_proposta: valorPropostaFinal,
-      skip_ajustar_valor: pularAjustarValor === true,
+      aceitar_mo_estimada: opcoes.aceitarMoEstimada === true,
+      ...(opcoes.valorOverride != null
+        ? { valor_override: opcoes.valorOverride, motivo_override: opcoes.motivoOverride ?? '' }
+        : {}),
     }),
   });
   const text = await res.text();
   let body: Record<string, unknown> = {};
-  try { body = JSON.parse(text); } catch {}
-
+  try { body = JSON.parse(text); } catch { /* resposta não-JSON */ }
   revalidatePath(`/licitacoes/${licitacaoId}`);
 
   if (!res.ok) {
+    const det = (body.details ?? {}) as Record<string, unknown>;
     return {
-      error: `Cadastro falhou (${res.status}): ${(body.error as string) ?? text.slice(0, 300)}`,
+      error: (body.error as string) ?? `Falha ao cadastrar a proposta (HTTP ${res.status}).`,
+      codigo: det.codigo as string | undefined,
+      trace_id: det.trace_id as string | undefined,
+      orientacao: (det.orientacao as string | null | undefined) ?? null,
     };
   }
-
-  // MUDANÇA: edge function agora SEMPRE salva o budget_id (mesmo se
-  // verificação falhar) porque o budget foi criado de fato — só a UI do
-  // Orçafascio pra abrir tá com bug intermitente. Devolve ok:true com
-  // warnings; UI mostra os warnings mas dá o link pro user testar.
   return {
     ok: true,
-    budget_id: body.budget_id as string | undefined,
-    budget_url: body.budget_url as string | undefined,
-    valor_aplicado: body.valor_aplicado as number | undefined,
-    warnings: body.warnings as string[] | undefined,
+    budget_id: body.budget_id as string,
+    budget_url: body.budget_url as string,
+    valor_aplicado: body.valor_aplicado as number,
+    valor_calculado: body.valor_calculado as number,
+    total_edital: body.total_edital as number,
+    warnings: (body.warnings as string[]) ?? [],
+    trace_id: body.trace_id as string,
   };
 }
 
+// Aprovação: só admin/aprovador, e não pode ser quem gerou a proposta (o
+// banco confere isso de novo na RPC aprovar_proposta, que grava o snapshot
+// imutável e trava a licitação).
+export async function aprovarProposta(
+  licitacaoId: string,
+  motivo?: string,
+): Promise<ActionResult> {
+  let u;
+  try {
+    u = await exigirPapel(['admin', 'aprovador']);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  const { error } = await createAdminClient(u.id).rpc('aprovar_proposta', {
+    p_licitacao_id: licitacaoId,
+    p_aprovador: u.id,
+    p_motivo: motivo?.trim() || null,
+  });
+  revalidatePath(`/licitacoes/${licitacaoId}`);
+  if (error) return { error: error.message };
+  return { ok: true };
+}
+
+// Reabre uma proposta aprovada como nova revisão (a aprovada fica guardada
+// como "substituída").
+export async function abrirNovaRevisao(
+  licitacaoId: string,
+  motivo: string,
+): Promise<ActionResult> {
+  let u;
+  try {
+    u = await exigirEdicaoLicitacao(licitacaoId);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  if (!motivo || motivo.trim().length < 10) {
+    return { error: 'Explique o motivo da nova revisão (mínimo 10 caracteres).' };
+  }
+  const { error } = await createAdminClient(u.id).rpc('abrir_nova_revisao', {
+    p_licitacao_id: licitacaoId,
+    p_usuario: u.id,
+    p_motivo: motivo.trim(),
+  });
+  revalidatePath(`/licitacoes/${licitacaoId}`);
+  if (error) return { error: error.message };
+  return { ok: true };
+}
+
 // Gera CSV pronto pra abrir no Excel/Google Sheets com a proposta detalhada.
-// Retorna string CSV (cliente faz o download via Blob).
-// CSV com separador ; pra Excel pt-BR não confundir com decimal.
+// Separador ; (Excel pt-BR). Células de texto escapadas contra injeção de
+// fórmula (=, +, -, @).
 export async function exportPropostaCSV(
   licitacaoId: string,
   descontoPercentual: number,
@@ -1481,57 +1459,39 @@ export async function exportPropostaCSV(
   if (proposta.error) return { error: proposta.error };
 
   const fmt = (n: number) => n.toFixed(2).replace('.', ',');
-  const esc = (s: string) => `"${s.replace(/"/g, '""')}"`;
+  const c = celulaCsv;
 
   const lines: string[] = [];
-  lines.push(
-    [
-      'Item',
-      'Descrição',
-      'Fonte',
-      'Código',
-      'Unidade',
-      'Qtd',
-      'PU Edital (com BDI)',
-      'Total Edital',
-      '% MO',
-      'Método MO',
-      'PU Proposta (com BDI)',
-      'Total Proposta',
-      'Desconto Efetivo %',
-      'Observação',
-    ].join(';'),
-  );
+  lines.push([
+    'Item', 'Descrição', 'Fonte', 'Código', 'Unidade', 'Qtd',
+    'PU Edital (com BDI)', 'Total Edital', '% MO', 'Método MO',
+    'PU Proposta (sem BDI)', 'PU Proposta (com BDI)', 'Total Proposta',
+    'Desconto Efetivo %', 'Observação',
+  ].join(';'));
   for (const it of proposta.itens) {
-    lines.push(
-      [
-        esc(it.item_codigo),
-        esc(it.descricao),
-        esc(it.fonte ?? ''),
-        esc(it.codigo ?? ''),
-        esc(it.unidade ?? ''),
-        fmt(it.quantidade),
-        fmt(it.pu_edital_com_bdi),
-        fmt(it.total_edital),
-        fmt(it.pct_mo),
-        esc(it.metodo_mo),
-        fmt(it.pu_proposta_com_bdi),
-        fmt(it.total_proposta),
-        fmt(it.desconto_efetivo_item_pct),
-        esc(it.obs),
-      ].join(';'),
-    );
+    lines.push([
+      c(it.item_codigo), c(it.descricao), c(it.fonte), c(it.codigo), c(it.unidade),
+      String(it.quantidade).replace('.', ','),
+      fmt(it.pu_edital_com_bdi), fmt(it.total_edital), fmt(it.pct_mo), c(it.metodo_mo),
+      fmt(it.pu_proposta_sem_bdi), fmt(it.pu_proposta_com_bdi), fmt(it.total_proposta),
+      fmt(it.desconto_efetivo_item_pct), c(it.obs),
+    ].join(';'));
   }
   lines.push('');
-  lines.push(`"RESUMO";"";"";"";"";"";"";${fmt(proposta.total_edital_com_bdi)};"";"";"";${fmt(proposta.total_proposta_com_bdi)};${fmt(proposta.desconto_efetivo_global_pct)};"Economia: ${fmt(proposta.economia)}"`);
-  lines.push(`"";;"BDI edital: ${fmt(proposta.bdi_edital)}%";"";"Desconto solicitado: ${fmt(descontoPercentual)}%";"";"";"";"";"";"";"";"";""`);
-  lines.push(`"";;"MO preservada: ${fmt(proposta.custo_mo_preservado)}";"";"Outros descontáveis: ${fmt(proposta.custo_outros_descontavel)}";"";"";"";"";"";"";"";"";""`);
+  lines.push(['RESUMO', '', '', '', '', '', '', fmt(proposta.total_edital_com_bdi), '', '', '', '',
+    fmt(proposta.total_proposta_com_bdi), fmt(proposta.desconto_efetivo_global_pct),
+    c(`Economia: ${fmt(proposta.economia)}`)].join(';'));
+  lines.push(['', '', c(`BDI edital: ${fmt(proposta.bdi_edital ?? 0)}%`), '',
+    c(`Desconto solicitado: ${fmt(descontoPercentual)}%`)].join(';'));
+  lines.push(['', '', c(`MO preservada: ${fmt(proposta.custo_mo_preservado)}`), '',
+    c(`Outros descontáveis: ${fmt(proposta.custo_outros_descontavel)}`)].join(';'));
+  if (proposta.requer_aceite_mo_estimada) {
+    lines.push(['', '', c(`Atenção: ${proposta.itens_mo_estimada} item(ns) com % de MO estimado por banco.`)].join(';'));
+  }
 
-  // BOM UTF-8 pro Excel abrir acentos corretamente
-  const csv = '﻿' + lines.join('\r\n');
+  const csv = '\uFEFF' + lines.join('\r\n');
   const stamp = new Date().toISOString().slice(0, 10);
   const filename = `proposta_${licitacaoId.slice(0, 8)}_${descontoPercentual.toString().replace('.', '_')}pct_${stamp}.csv`;
-
   return { ok: true, csv, filename };
 }
 
@@ -1544,6 +1504,8 @@ export async function exportPropostaCSV(
 // extração). NÃO deleta nada do MyBase ou do orçamento no Orçafascio web —
 // isso o usuário precisa fazer manualmente (ou via API key, futura feature).
 export async function resetOrcafascio(licitacaoId: string): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -1593,6 +1555,8 @@ export async function resetOrcafascio(licitacaoId: string): Promise<ActionResult
 }
 
 export async function resetToDraft(licitacaoId: string): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   // Volta pro estado inicial: status='rascunho' + apaga extracoes/composicoes
   // pra o user poder re-extrair do zero. Útil quando JSON do LLM veio
   // muito errado e precisa começar de novo.
@@ -1638,6 +1602,8 @@ export async function resetToDraft(licitacaoId: string): Promise<ActionResult> {
  * pra 'aguardando_revisao_humana'. Preserva extracoes_ocr + composicoes_extraidas.
  */
 export async function resetToReview(licitacaoId: string): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
