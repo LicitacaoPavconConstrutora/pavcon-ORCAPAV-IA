@@ -777,6 +777,54 @@ export async function verificarBudgetAbre(
   return { ok: false, url_final: null, passos, motivo: ultimoMotivo };
 }
 
+export interface ConteudoBudget {
+  /** true = o Orçafascio respondeu e o orçamento não tem nenhuma composição. */
+  vazio: boolean | null;
+  /** Tipos de insumo presentes (vazio quando não há composição). */
+  tipos_insumo: number[];
+  /** Etapas com subníveis que o relatório enxerga. */
+  etapas: string[];
+  motivo?: string;
+}
+
+/**
+ * Lê o conteúdo real do orçamento. A página /orc/orcamentos/{id} não traz os
+ * itens no HTML (a tela carrega depois, por script), então não serve para
+ * saber se o lote de itens entrou. O endpoint que a própria tela usa para os
+ * relatórios devolve os tipos de insumo presentes: lista vazia = orçamento
+ * sem nenhuma composição. Conferido em 22/12/2026: orçamento com itens →
+ * [14,4,3]; orçamentos que ficaram vazios → [].
+ */
+export async function lerConteudoBudget(ctx: OpContext, budgetId: string): Promise<ConteudoBudget> {
+  try {
+    const resp = await fetch(`${BASE}/v2023/orc/orcamentos/${budgetId}/get_report_data`, {
+      method: 'GET',
+      headers: {
+        Cookie: ctx.session.cookie_header,
+        'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      redirect: 'manual',
+    });
+    const texto = await resp.text();
+    if (resp.status !== 200) {
+      return { vazio: null, tipos_insumo: [], etapas: [], motivo: `get_report_data respondeu ${resp.status}` };
+    }
+    const json = JSON.parse(texto) as { report_data?: { resource_types?: unknown; levels_of_phases?: unknown } };
+    const tipos = Array.isArray(json.report_data?.resource_types)
+      ? (json.report_data!.resource_types as unknown[]).map(Number).filter((n) => Number.isFinite(n))
+      : null;
+    const etapas = Array.isArray(json.report_data?.levels_of_phases)
+      ? (json.report_data!.levels_of_phases as unknown[]).map(String)
+      : [];
+    if (tipos == null) return { vazio: null, tipos_insumo: [], etapas, motivo: 'resposta sem resource_types' };
+    return { vazio: tipos.length === 0, tipos_insumo: tipos, etapas };
+  } catch (e) {
+    return { vazio: null, tipos_insumo: [], etapas: [], motivo: e instanceof Error ? e.message.slice(0, 150) : String(e) };
+  }
+}
+
 /** Gera UUID v4 — usado pra preencher base_id de itens novos */
 export function uuidv4(): string {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {

@@ -44,9 +44,11 @@ import {
 import {
   addItemsBatch,
   type BudgetItem,
+  type BudgetItemComposition,
   createBudget,
   createContext,
   fonteToBase,
+  lerConteudoBudget,
   OrcafascioV2023Error,
   updateBases,
   type ResultadoBases,
@@ -874,9 +876,70 @@ Deno.serve(async (req: Request) => {
       warnings.push(`Verificação pós-cadastro falhou (rede): ${e instanceof Error ? e.message.slice(0, 120) : 'erro'}`);
     }
 
+    // ---- 8.6) Conteúdo real do orçamento ------------------------------------
+    // A página do orçamento não traz os itens (a tela carrega por script), e o
+    // POST de itens responde {"reload": false} com 200 tanto quando grava
+    // quanto quando descarta o lote inteiro. VARZEA BRANCA TESTE (22/12) e
+    // "teste" (21/12) ficaram vazios assim e foram marcados como concluídos.
+    // get_report_data diz se há composição no orçamento.
+    const temComposicao = items.some((it) => it.kind === 'composition');
+    const envioIsolado: string[] = [];
+    let reenviouSemSuspeitos = false;
+    if (temComposicao) {
+      let conteudo = await lerConteudoBudget(ctx, budget_id);
+      if (conteudo.vazio === true && conteudo.etapas.length === 0) {
+        // Lote descartado inteiro. Um item que o Orçafascio não aceita derruba
+        // todos. Suspeitos: composições próprias (MyBase) criadas segundos
+        // antes e itens com quantidade zero. Reenvia sem eles no MESMO
+        // orçamento (está vazio, não duplica nada) e depois manda cada
+        // suspeito sozinho, para que um item ruim só derrube a si mesmo.
+        const suspeito = (it: BudgetItem) =>
+          it.kind === 'composition' && (it.base === 'MYBASE' || !(Number(it.qty) > 0));
+        const seguros = items.filter((it) => !suspeito(it));
+        const suspeitos = items.filter(suspeito);
+        warnings.push(`⚠ O Orçafascio descartou o lote de ${items.length} itens sem avisar.`);
+        if (suspeitos.length > 0 && seguros.some((it) => it.kind === 'composition')) {
+          reenviouSemSuspeitos = true;
+          warnings.push(
+            `Reenviado sem ${suspeitos.length} item(ns) suspeito(s) (composições próprias e quantidade zero).`,
+          );
+          for (let i = 0; i < seguros.length; i += 300) {
+            await addItemsBatch(ctx, budget_id, seguros.slice(i, i + 300));
+          }
+          await new Promise((r) => setTimeout(r, 2500));
+          conteudo = await lerConteudoBudget(ctx, budget_id);
+          if (conteudo.vazio === false) {
+            for (const it of suspeitos) {
+              try {
+                await addItemsBatch(ctx, budget_id, [it]);
+                const c = it as BudgetItemComposition;
+                envioIsolado.push(`${c.itemization} (${c.base} ${c.code}, qtd ${c.qty})`);
+              } catch (e) {
+                warnings.push(`Item ${it.itemization} recusado: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
+              }
+            }
+            warnings.push(
+              `⚠ O lote completo foi recusado; entrou sem os itens suspeitos. Estes foram enviados um a um ` +
+                `e PRECISAM ser conferidos no Orçafascio: ${envioIsolado.join('; ')}.`,
+            );
+          }
+        }
+      }
+      if (conteudo.vazio === true) {
+        orcamentoVazio = true;
+        orcamentoVerificado = false;
+      } else if (conteudo.vazio === false) {
+        orcamentoVerificado = true;
+      } else {
+        orcamentoVerificado = false;
+        warnings.push(`Não consegui conferir o conteúdo do orçamento (${conteudo.motivo ?? 'sem resposta'}). Abra e confira.`);
+      }
+    }
+
     if (orcamentoVazio) {
       const motivo =
-        `O Orçafascio recebeu ${items.length} itens mas o orçamento ficou VAZIO (sem nenhuma etapa ou composição). ` +
+        `O Orçafascio recebeu ${items.length} itens mas o orçamento ficou VAZIO (nenhuma composição entrou)` +
+        (reenviouSemSuspeitos ? ', mesmo reenviando sem as composições próprias e sem itens de quantidade zero. ' : '. ') +
         (resultadoBases && resultadoBases.nao_ativados.length > 0
           ? `Bancos que não ficaram ativos: ${resultadoBases.nao_ativados.join(', ')} — causa provável. `
           : '') +
