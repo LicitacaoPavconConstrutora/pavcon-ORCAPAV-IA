@@ -49,6 +49,7 @@ import {
   fonteToBase,
   OrcafascioV2023Error,
   updateBases,
+  type ResultadoBases,
   updateBdi,
   updateLeisSociais,
   uuidv4,
@@ -163,10 +164,13 @@ function inferBaseData(
   cabecalho: Record<string, unknown> | null,
   banco: string,
 ): { estado: string; data: string } {
-  const desc = String(cabecalho?.data_base_descricao ?? '');
+  // "07//2026" (erro de digitação comum) → "07/2026"
+  const desc = String(cabecalho?.data_base_descricao ?? '').replace(/\/{2,}/g, '/');
   const ufLicit = String(cabecalho?.uf ?? 'PI').toUpperCase().slice(0, 2);
-  // Split por vírgula: cada token contém info de 1 banco
-  const tokens = desc.split(/[,;]/).map((t) => t.trim());
+  // Cada token contém info de 1 banco. Separadores vistos nos editais:
+  // vírgula, ponto e vírgula, " E " ("SINAPI 08/2026 E ORSE 07/2026"), "+"
+  // e " / " entre bancos. Antes só vírgula: a ORSE herdava a data da SINAPI.
+  const tokens = desc.split(/[,;+]|\s+e\s+|\s+\/\s+|\s+-\s+(?=[A-Za-z])/i).map((t) => t.trim()).filter(Boolean);
   const variantes = [banco, banco.replace(/3$/, ''), banco + '3'];
   for (const v of variantes) {
     const re = new RegExp(`^\\s*${v}\\b`, 'i');
@@ -212,6 +216,16 @@ function inferBaseData(
     if (data) {
       return { estado: (ufMatch?.[1] ?? ufLicit).toUpperCase(), data };
     }
+  }
+  // A descrição cita OUTROS bancos e não este: não empresta a data de outro
+  // banco (versões não coincidem entre bancos — ORSE 08/2026 não existe
+  // quando a SINAPI é 08/2026). Data vazia → updateBases escolhe uma versão
+  // que existe no Orçafascio e registra o ajuste.
+  const citaOutroBanco = Object.keys(ORCAFASCIO_BANKS).some((b) =>
+    !variantes.includes(b) && new RegExp(`\\b${b.replace(/ /g, '\\s+')}\\b`, 'i').test(desc)
+  ) || /\bSICRO\b/i.test(desc) && !variantes.includes('SICRO3');
+  if (citaOutroBanco) {
+    return { estado: ufLicit, data: '' };
   }
   // Token não casou com nome do banco — quando data_base_descricao traz só
   // a data sem mencionar o banco (ex: "Janeiro/2026"), aplica a todos.
@@ -460,14 +474,35 @@ Deno.serve(async (req: Request) => {
           rounding_option: 2,
         };
       });
+    // Bancos que de fato ficaram ativos no orçamento (relidos do form).
+    // null = não deu pra confirmar (aí não filtramos itens por banco).
+    let basesAtivas: Set<string> | null = null;
+    let resultadoBases: ResultadoBases | null = null;
     if (bancos.length > 0) {
       // updateBases agora lê os defaults do form (todos os ~23 bancos) e
       // faz merge com os que queremos sobrescrever. Rails exige form completo.
       try {
-        await updateBases(ctx, budget_id, {
+        resultadoBases = await updateBases(ctx, budget_id, {
           bancos,
           atualizar_composicoes: true,
         });
+        for (const a of resultadoBases.ajustes) {
+          warnings.push(`Base ${a.banco}: ${a.motivo}.`);
+        }
+        if (resultadoBases.nao_ativados.length > 0) {
+          warnings.push(
+            `⚠ Bancos que NÃO ficaram ativos no orçamento: ${resultadoBases.nao_ativados.join(', ')}. ` +
+              'Os itens desses bancos foram enviados num lote separado e podem não aparecer.',
+          );
+        }
+        if (resultadoBases.ativos.length > 0 || resultadoBases.nao_ativados.length > 0) {
+          basesAtivas = new Set(resultadoBases.ativos);
+        }
+        // Mostra no resumo a versão que foi de fato usada.
+        for (const b of bancos) {
+          const v = resultadoBases.versoes[b.nome];
+          if (v) b.data = v;
+        }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         warnings.push(
@@ -703,9 +738,29 @@ Deno.serve(async (req: Request) => {
       // Limite empírico: ~300 items dentro do limite de body urlencoded.
       // Pra orçamentos maiores, fragmenta em chunks de 300 — risco de
       // race entre chunks volta, mas raro.
+      // Itens de banco que não ficou ativo vão num lote separado, DEPOIS:
+      // se o Orçafascio descartar o lote por causa deles, o resto do
+      // orçamento não vai junto.
+      const baseOk = (it: BudgetItem) =>
+        it.kind === 'phase' || it.base === 'MYBASE' || basesAtivas == null || basesAtivas.has(it.base);
+      const principais = items.filter(baseOk);
+      const pendentes = items.filter((it) => !baseOk(it));
       const CHUNK = 300;
-      for (let i = 0; i < items.length; i += CHUNK) {
-        await addItemsBatch(ctx, budget_id, items.slice(i, i + CHUNK));
+      for (let i = 0; i < principais.length; i += CHUNK) {
+        await addItemsBatch(ctx, budget_id, principais.slice(i, i + CHUNK));
+      }
+      if (pendentes.length > 0) {
+        warnings.push(
+          `⚠ ${pendentes.length} composição(ões) de banco não ativo enviadas à parte: ` +
+            pendentes.slice(0, 8).map((it) => `${it.itemization} (${it.kind === 'composition' ? it.base : ''})`).join('; ') +
+            (pendentes.length > 8 ? ` e mais ${pendentes.length - 8}` : '') +
+            '. Confira no Orçafascio e ative a base se faltarem.',
+        );
+        try {
+          await addItemsBatch(ctx, budget_id, pendentes);
+        } catch (e) {
+          warnings.push(`Lote de bancos não ativos falhou: ${e instanceof Error ? e.message.slice(0, 150) : String(e)}`);
+        }
       }
     }
 
@@ -779,6 +834,9 @@ Deno.serve(async (req: Request) => {
     // depois e a URL retornava 302→listagem. Faz GET no budget URL — se
     // redirect, sinaliza erro fatal no warning.
     let orcamentoVerificado = false;
+    let orcamentoVazio = false;
+    // Dá tempo do Orçafascio processar o lote antes de olhar.
+    await new Promise((r) => setTimeout(r, 2500));
     try {
       const verifyResp = await fetch(`https://app.orcafascio.com/orc/orcamentos/${budget_id}`, {
         method: 'GET',
@@ -791,7 +849,15 @@ Deno.serve(async (req: Request) => {
       });
       const location = verifyResp.headers.get('location') ?? '';
       if (verifyResp.status === 200) {
-        orcamentoVerificado = true;
+        const html = await verifyResp.text();
+        // Tela de orçamento sem nenhum item. O POST de itens responde
+        // {"reload": false} com 200 tanto quando grava quanto quando descarta
+        // o lote — a única prova é a página do orçamento.
+        if (/Comece a preencher seu Or[çc]amento/i.test(html)) {
+          orcamentoVazio = true;
+        } else {
+          orcamentoVerificado = true;
+        }
       } else if (verifyResp.status === 302 || verifyResp.status === 303) {
         if (location.includes('/login')) {
           warnings.push('Verificação pós-cadastro: sessão expirou. Recarregue e tente abrir o orçamento manualmente.');
@@ -806,6 +872,37 @@ Deno.serve(async (req: Request) => {
       }
     } catch (e) {
       warnings.push(`Verificação pós-cadastro falhou (rede): ${e instanceof Error ? e.message.slice(0, 120) : 'erro'}`);
+    }
+
+    if (orcamentoVazio) {
+      const motivo =
+        `O Orçafascio recebeu ${items.length} itens mas o orçamento ficou VAZIO (sem nenhuma etapa ou composição). ` +
+        (resultadoBases && resultadoBases.nao_ativados.length > 0
+          ? `Bancos que não ficaram ativos: ${resultadoBases.nao_ativados.join(', ')} — causa provável. `
+          : '') +
+        'Nada foi marcado como concluído. Apague o orçamento vazio no Orçafascio e cadastre de novo.';
+      const { data: licErr } = await admin.from('licitacoes').select('cadastro_resumo').eq('id', licitacaoId).maybeSingle();
+      if (!isProposta) {
+        await admin.from('licitacoes').update({
+          status: 'erro',
+          cadastro_resumo: {
+            ...((licErr?.cadastro_resumo as Record<string, unknown> | null) ?? {}),
+            budget_id,
+            budget_url: `https://app.orcafascio.com/orc/orcamentos/${budget_id}`,
+            orcamento_vazio: true,
+            total_itens_batch: items.length,
+            bancos_configurados: bancos.map((b) => `${b.nome} ${b.estado ?? ''} ${b.data}`.trim()),
+            falhou_em: new Date().toISOString(),
+            warnings: [...warnings.map((w) => `[Passo 2 - Orçamento] ${w}`), `[Passo 2 - Orçamento] ${motivo}`],
+          },
+        }).eq('id', licitacaoId);
+      }
+      return errorResponse(502, motivo, {
+        budget_id,
+        budget_url: `https://app.orcafascio.com/orc/orcamentos/${budget_id}`,
+        warnings,
+        trace_id: traceId,
+      });
     }
 
     // ---- 9) Persiste budget_id na licitação + transição --------------------

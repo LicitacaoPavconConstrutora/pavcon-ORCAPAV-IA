@@ -336,10 +336,19 @@ export async function updateLeisSociais(
  * É preciso enviar o form COMPLETO pra updateBases — mandar só alguns campos
  * faz o Rails crashar com 500 (controller itera sobre todos os bancos
  * conhecidos e quebra se faltar param). */
+interface FormBases {
+  banks: string[];
+  defaults: Record<string, { data?: string; estado?: string }>;
+  /** Todas as opções de cada select (versões e UFs disponíveis). */
+  opcoes: Record<string, { data: string[]; estado: string[] }>;
+  /** Bancos com o checkbox "exibir relatório" marcado (= ativos no orçamento). */
+  ativos: string[];
+}
+
 async function fetchBasesFormDefaults(
   ctx: OpContext,
   budgetId: string,
-): Promise<{ banks: string[]; defaults: Record<string, { data?: string; estado?: string }> }> {
+): Promise<FormBases> {
   const r = await fetch(`${BASE}/orc/orcamentos/${budgetId}`, {
     method: 'GET',
     headers: {
@@ -362,6 +371,7 @@ async function fetchBasesFormDefaults(
   const form = m[0];
   const banks = new Set<string>();
   const defaults: Record<string, { data?: string; estado?: string }> = {};
+  const opcoes: Record<string, { data: string[]; estado: string[] }> = {};
   // Orçafascio mistura aspas simples e duplas no HTML. Aceita as duas.
   const Q = `["']`;
   const selectRe = new RegExp(
@@ -375,37 +385,100 @@ async function fetchBasesFormDefaults(
     const optionsHtml = sm[3];
     const selectedRe = new RegExp(`<option[^>]*value=${Q}([^"']+)${Q}[^>]*selected`);
     const firstRe = new RegExp(`<option[^>]*value=${Q}([^"']+)${Q}`);
+    const todasRe = new RegExp(`<option[^>]*value=${Q}([^"']+)${Q}`, 'g');
     const value = optionsHtml.match(selectedRe)?.[1] ?? optionsHtml.match(firstRe)?.[1];
     if (!value) continue;
     banks.add(bank);
     if (!defaults[bank]) defaults[bank] = {};
     defaults[bank][field] = value;
+    if (!opcoes[bank]) opcoes[bank] = { data: [], estado: [] };
+    let om: RegExpExecArray | null;
+    while ((om = todasRe.exec(optionsHtml)) !== null) opcoes[bank][field].push(om[1]);
   }
   // Também coleta nomes dos bancos via checkboxes (caso algum banco só tenha relatorio)
   const cbRe = new RegExp(
-    `<input[^>]+type=${Q}checkbox${Q}[^>]+name=${Q}([^"']+?)_exibir_relatorio${Q}`,
+    `<input[^>]+type=${Q}checkbox${Q}[^>]+name=${Q}([^"']+?)_exibir_relatorio${Q}[^>]*>`,
     'g',
   );
+  const ativos: string[] = [];
   while ((sm = cbRe.exec(form)) !== null) {
     banks.add(sm[1]);
+    if (/\bchecked\b/i.test(sm[0])) ativos.push(sm[1]);
   }
-  return { banks: Array.from(banks), defaults };
+  return { banks: Array.from(banks), defaults, opcoes, ativos };
+}
+
+/** "MM/AAAA" → número comparável (AAAAMM); outros formatos → null. */
+function chaveMesAno(v: string): number | null {
+  const m = v.match(/^(\d{1,2})\/(\d{4})$/);
+  return m ? Number(m[2]) * 100 + Number(m[1]) : null;
+}
+
+/**
+ * Escolhe uma versão que EXISTE no select do Orçafascio. Pedido que não
+ * existe (ex.: ORSE 08/2026 quando a última é 07/2026) era aceito em silêncio
+ * pelo form e o banco ficava fora do orçamento — e todos os itens dele junto.
+ */
+function escolherVersao(
+  pedida: string | undefined,
+  disponiveis: string[],
+  padrao: string | undefined,
+): { usada: string | undefined; motivo: string | null } {
+  if (disponiveis.length === 0) return { usada: pedida ?? padrao, motivo: null };
+  if (pedida && disponiveis.includes(pedida)) return { usada: pedida, motivo: null };
+  // Mesmo valor com zero à esquerda diferente ("7/2026" vs "07/2026", "28" vs "028").
+  if (pedida) {
+    const norm = (x: string) => x.replace(/^0+/, '').replace(/\/0+/, '/');
+    const igual = disponiveis.find((d) => norm(d) === norm(pedida));
+    if (igual) return { usada: igual, motivo: null };
+  }
+  const alvo = pedida ? chaveMesAno(pedida) : null;
+  if (alvo != null) {
+    const anteriores = disponiveis
+      .map((d) => ({ d, k: chaveMesAno(d) }))
+      .filter((x): x is { d: string; k: number } => x.k != null && x.k <= alvo)
+      .sort((a, b) => b.k - a.k);
+    if (anteriores.length > 0) {
+      return { usada: anteriores[0].d, motivo: `versão ${pedida} não existe no Orçafascio; usada a anterior mais próxima (${anteriores[0].d})` };
+    }
+  }
+  const usada = padrao ?? disponiveis[0];
+  return {
+    usada,
+    motivo: pedida
+      ? `versão ${pedida} não existe no Orçafascio; usada ${usada}`
+      : `edital não informa a versão; usada ${usada}`,
+  };
+}
+
+export interface ResultadoBases {
+  /** Bancos pedidos que ficaram ativos no orçamento (relido do form). */
+  ativos: string[];
+  /** Bancos pedidos que NÃO ficaram ativos. */
+  nao_ativados: string[];
+  /** Versões trocadas porque a pedida não existe. */
+  ajustes: Array<{ banco: string; pedida: string | null; usada: string | null; motivo: string }>;
+  /** Versão efetivamente enviada por banco. */
+  versoes: Record<string, string | null>;
 }
 
 /** Atualiza bases (bancos de referência: SINAPI/SICRO3/ORSE/...).
  * Faz GET no orçamento pra ler defaults de todos os bancos, e MERGE com
  * os overrides em `input.bancos`. Submete o form COMPLETO (~70 campos) —
- * Orçafascio retorna 500 se receber só parte dos bancos. */
+ * Orçafascio retorna 500 se receber só parte dos bancos. Depois relê o form
+ * e informa quais bancos realmente ficaram ativos. */
 export async function updateBases(
   ctx: OpContext,
   budgetId: string,
   input: BasesInput,
-): Promise<void> {
-  const { banks: allBanks, defaults } = await fetchBasesFormDefaults(ctx, budgetId);
+): Promise<ResultadoBases> {
+  const { banks: allBanks, defaults, opcoes } = await fetchBasesFormDefaults(ctx, budgetId);
 
   const overridesByName = new Map<string, BasesInput['bancos'][number]>();
   for (const b of input.bancos) overridesByName.set(b.nome, b);
 
+  const ajustes: ResultadoBases['ajustes'] = [];
+  const versoes: Record<string, string | null> = {};
   const data: Record<string, string> = {
     // Radio com valor JSON-stringified (não 1/0). Default: atualiza tudo.
     atualizar_composicoes: input.atualizar_composicoes !== false
@@ -419,14 +492,27 @@ export async function updateBases(
     data[`${bank}_exibir_relatorio`] = override
       ? override.exibir_relatorio !== false ? 'true' : 'false'
       : 'false';
-    // estado: usa override se tiver, senão default do form (só se o select existe)
-    const estado = override?.estado ?? def.estado;
+    // estado: usa override se tiver (e existir no select), senão default do form
+    let estado = override?.estado ?? def.estado;
+    const ufs = opcoes[bank]?.estado ?? [];
+    if (estado && ufs.length > 0 && !ufs.includes(estado)) estado = def.estado;
     if (estado) data[`${bank}_estado`] = estado;
-    // data: usa override se tiver, senão default do form
-    const dataValue = override?.data ?? def.data;
+    // data: só versões que existem no select
+    let dataValue = def.data;
+    if (override) {
+      const esc = escolherVersao(override.data || undefined, opcoes[bank]?.data ?? [], def.data);
+      dataValue = esc.usada;
+      versoes[bank] = esc.usada ?? null;
+      if (esc.motivo) ajustes.push({ banco: bank, pedida: override.data || null, usada: esc.usada ?? null, motivo: esc.motivo });
+    }
     if (dataValue) data[`${bank}_data`] = dataValue;
     if (override?.rounding_option != null) {
       data[`${bank}_rounding_option`] = String(override.rounding_option);
+    }
+  }
+  for (const b of input.bancos) {
+    if (!allBanks.includes(b.nome)) {
+      ajustes.push({ banco: b.nome, pedida: b.data || null, usada: null, motivo: 'banco não existe no formulário de bases do Orçafascio' });
     }
   }
 
@@ -436,6 +522,22 @@ export async function updateBases(
     data,
     'updateBases',
   );
+
+  // Relê: o form aceita valores inválidos sem erro e simplesmente não ativa
+  // o banco. Só dá pra saber relendo.
+  let ativosAgora: string[] = [];
+  try {
+    ativosAgora = (await fetchBasesFormDefaults(ctx, budgetId)).ativos;
+  } catch {
+    ativosAgora = [];
+  }
+  const pedidos = input.bancos.map((b) => b.nome);
+  return {
+    ativos: pedidos.filter((n) => ativosAgora.includes(n)),
+    nao_ativados: ativosAgora.length > 0 ? pedidos.filter((n) => !ativosAgora.includes(n)) : [],
+    ajustes,
+    versoes,
+  };
 }
 
 /**
