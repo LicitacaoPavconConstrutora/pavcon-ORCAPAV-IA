@@ -57,6 +57,9 @@ interface RequestBody {
   motivo_override?: string;
   modo_arredondamento?: ModoArredondamento;
   trace_id?: string;
+  /** Campos da tela antiga (antes de dez/2026). Ignorados, mas indicam o cliente legado. */
+  valor_proposta?: number;
+  skip_ajustar_valor?: boolean;
 }
 
 const ERR_AUTH_TO_HTTP: Record<OrcafascioWebError['code'], number> = {
@@ -202,7 +205,13 @@ Deno.serve(async (req: Request) => {
       { bdiPercentual: bdi, descontoPercentual: desconto, modo },
     );
 
-    if (calculo.requer_aceite_mo_estimada && body.aceitar_mo_estimada !== true) {
+    // Tela antiga (ainda publicada até o merge do frontend novo) não tem a
+    // caixa de aceite: a chamada dela conta como aceite implícito, registrado
+    // em orcamento_propostas.detalhe. O valor continua calculado aqui.
+    const clienteLegado = body.aceitar_mo_estimada === undefined &&
+      ('valor_proposta' in body || 'skip_ajustar_valor' in body);
+    const aceiteMo = body.aceitar_mo_estimada === true || clienteLegado;
+    if (calculo.requer_aceite_mo_estimada && !aceiteMo) {
       return errorResponse(422,
         `${calculo.itens_mo_estimada} item(ns) usam % de mão de obra estimado (não há decomposição). ` +
         'Confirme que aceita a estimativa para gerar a proposta.',
@@ -250,7 +259,10 @@ Deno.serve(async (req: Request) => {
       motivo_override: metodo === 'override' ? motivoOverride : null,
       aceitou_mo_estimada: calculo.requer_aceite_mo_estimada,
       criado_por: usuario.id,
-      detalhe: { modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId },
+      detalhe: {
+        modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
+        ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga', valor_enviado_pela_tela: body.valor_proposta ?? null } : {}),
+      },
     }).select('id').single();
     if (propErr) throw propErr;
     propostaId = prop.id as string;
@@ -310,6 +322,7 @@ Deno.serve(async (req: Request) => {
       detalhe: {
         modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
         url_final: final.url_final, ajuste_location: ajuste.location,
+        ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga' } : {}),
       },
       atualizado_em: new Date().toISOString(),
     }).eq('id', propostaId);

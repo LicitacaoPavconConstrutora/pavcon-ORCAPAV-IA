@@ -1,0 +1,79 @@
+// node --test --experimental-strip-types tests/*.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { consolidarBlocos, numero, stripCodeFences } from '../supabase/functions/extracao-edital/consolidar.ts';
+
+const svc = (codigo, total, extra = {}) => ({ item_codigo: codigo, tipo: 'servico', descricao: `Serviço ${codigo}`, quantidade: 1, preco_unitario_com_bdi: total, preco_total: total, fonte: 'SINAPI', codigo: '1000', ...extra });
+const grp = (codigo, total) => ({ item_codigo: codigo, tipo: 'grupo', descricao: `Grupo ${codigo}`, preco_total: total });
+
+test('caso Igarapé: grupo 2.2 cortado é marcado como incompleto', () => {
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 6, cabecalho: { bdi_percentual: 28.77 },
+      itens: [grp('1', 300), svc('1.1', 100), svc('1.2', 200), grp('2', 21384025.68), grp('2.2', 21384025.68), svc('2.2.1', 2434731.56)] },
+  ]);
+  assert.equal(r.validacao.incompleta, true);
+  const g = r.validacao.grupos_divergentes.find((x) => x.item_codigo === '2.2');
+  assert.ok(g);
+  assert.equal(Math.round(g.diferenca * 100), Math.round((21384025.68 - 2434731.56) * 100));
+});
+
+test('blocos juntam na ordem das páginas e total bate com o edital', () => {
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 7, pagina_fim: 12, itens: [svc('1.2', 200)], cabecalho: { valor_total_com_bdi: '300,00' } },
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 6, itens: [grp('1', 300), svc('1.1', 100)] },
+  ]);
+  assert.deepEqual(r.itens.map((i) => i.item_codigo), ['1', '1.1', '1.2']);
+  assert.equal(r.validacao.total_servicos, 300);
+  assert.equal(r.validacao.incompleta, false);
+});
+
+test('repetição na virada de bloco é removida; numeração que reinicia é preservada', () => {
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 2, itens: [svc('1.1', 10), svc('1.2', 20)] },
+    { arquivo_ordem: 1, pagina_inicio: 3, pagina_fim: 4, itens: [svc('1.2', 20), svc('1.3', 30)] },
+    { arquivo_ordem: 1, pagina_inicio: 9, pagina_fim: 9, itens: [svc('1.1', 99, { descricao: 'Outra etapa' })] },
+  ]);
+  assert.deepEqual(r.itens.map((i) => i.item_codigo), ['1.1', '1.2', '1.3', '1.1#2']);
+  assert.equal(r.validacao.itens_duplicados_removidos, 1);
+});
+
+test('composição própria detalhada em outra página é ligada pelo código, com classe e fonte normalizadas', () => {
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 1, itens: [svc('3.1', 50, { fonte: 'Própria', codigo: 'COMP 05' })] },
+    { arquivo_ordem: 1, pagina_inicio: 40, pagina_fim: 40, itens: [], composicoes: [{ codigo: 'COMP-05', itens: [
+      { classe: 'Mão de obra', fonte: 'SINAPI', descricao: 'SERVENTE COM ENCARGOS', unidade: 'h', coeficiente: '0,5', preco_unitario: 20 },
+      { classe: 'material', fonte: 'DER-MG', descricao: 'AREIA', unidade: 'm3', coeficiente: 0.1, preco_unitario: 100 },
+    ] }] },
+  ]);
+  const it = r.itens[0];
+  assert.equal(it.fonte, 'PROPRIA');
+  assert.equal(it.subitens.length, 2);
+  assert.equal(it.subitens[0].classe, 'MAO_DE_OBRA');
+  assert.equal(it.subitens[0].coeficiente, 0.5);
+  assert.equal(it.subitens[1].fonte, 'OUTRA');
+  assert.equal(r.validacao.proprias_sem_detalhe.length, 0);
+});
+
+test('fonte desconhecida vira OUTRA com o original guardado', () => {
+  const r = consolidarBlocos([{ arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 1, itens: [svc('1', 10, { fonte: 'SMOP INFRA' }), svc('2', 10, { fonte: 'DER-MG' })] }]);
+  assert.equal(r.itens[0].fonte, 'SMOP');
+  assert.equal(r.itens[1].fonte, 'OUTRA');
+  assert.equal(r.itens[1].metadata.fonte_original, 'DER-MG');
+});
+
+test('números em formato brasileiro e cercas de código', () => {
+  assert.equal(numero('1.234.567,89'), 1234567.89);
+  assert.equal(numero('R$ 12,5'), 12.5);
+  assert.equal(numero('1234.5'), 1234.5);
+  assert.equal(numero('abc'), null);
+  assert.equal(stripCodeFences('```json\n{"a":1}\n```'), '{"a":1}');
+  assert.equal(stripCodeFences('```json\n{"a":1'), '{"a":1');
+  assert.equal(stripCodeFences('{"a":1}'), '{"a":1}');
+});
+
+test('regras de fonte/classe: cópia do frontend idêntica à da Edge Function', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const a = await readFile(new URL('../supabase/functions/_shared/fonte.ts', import.meta.url), 'utf8');
+  const b = await readFile(new URL('../frontend/src/lib/fonte.ts', import.meta.url), 'utf8');
+  assert.equal(b, a);
+});

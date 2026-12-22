@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { ChecklistPreCadastro } from './checklist-pre-cadastro';
 import { DiagnosticoCadastro } from './diagnostico-cadastro';
-import { ExtractionPanel } from './extraction-panel';
+import { ExtractionPanel, type ProgressoExtracao, type ValidacaoExtracao } from './extraction-panel';
 import { FloatingClaudio } from './floating-claudio';
 import { StatusActions } from './status-actions';
 import { PollRefresher } from './poll-refresher';
@@ -36,7 +36,7 @@ export default async function LicitacaoDetailPage({
       .order('created_at', { ascending: false }),
     supabase
       .from('extracoes_ocr')
-      .select('id, status, created_at, concluido_em, llm_model, prompt_versao, tokens_input, tokens_output, custo_usd, duracao_ms, json_extraido, json_corrigido, erro_detalhe, revisado_por, revisado_em')
+      .select('id, status, created_at, concluido_em, llm_model, prompt_versao, tokens_input, tokens_output, custo_usd, duracao_ms, json_extraido, json_corrigido, erro_detalhe, revisado_por, revisado_em, progresso, validacao')
       .eq('licitacao_id', id)
       .order('created_at', { ascending: false }),
   ]);
@@ -312,6 +312,8 @@ export default async function LicitacaoDetailPage({
                 custo_usd: ultimaExtracao.custo_usd,
                 duracao_ms: ultimaExtracao.duracao_ms,
                 erro_detalhe: ultimaExtracao.erro_detalhe,
+                progresso: (ultimaExtracao.progresso as ProgressoExtracao | null) ?? null,
+                validacao: (ultimaExtracao.validacao as ValidacaoExtracao | null) ?? null,
                 json:
                   (ultimaExtracao.json_corrigido as
                     | { cabecalho: Record<string, unknown>; itens: ExtractedItem[] }

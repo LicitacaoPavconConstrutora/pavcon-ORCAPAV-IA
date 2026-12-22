@@ -11,6 +11,7 @@ import {
   type ItemResultado,
   type ResultadoCalculo,
 } from '@/lib/calculo-proposta';
+import { normalizeClasse, normalizeFonte as normalizarFonte } from '@/lib/fonte';
 
 // Autorização: perfil ativo e editor da licitação (dono ou admin). As
 // Server Actions usam o service-role, então a checagem tem que ser aqui.
@@ -267,7 +268,26 @@ export async function saveExtractionEdits(
   // + dono da revisão; checagem extra abaixo via licitacao_id).
   const admin = createAdminClient();
 
-  // 1) Salva json_corrigido + marca quem revisou
+  const { data: extr } = await admin
+    .from('extracoes_ocr')
+    .select('id')
+    .eq('id', extracaoId)
+    .eq('licitacao_id', licitacaoId)
+    .maybeSingle();
+  if (!extr) return { error: 'Extração não pertence a esta licitação.' };
+
+  // 1) Itens e subitens numa transação só (gravar_itens_orcamento): ou grava
+  //    tudo ou nada. Antes eram três passos soltos (apaga, reinsere, insere
+  //    subitens) e uma falha no meio deixava o orçamento pela metade.
+  const montagem = montarItensGravacao(jsonCorrigido.itens as unknown as ItemEntrada[]);
+  const { error: gravErr } = await admin.rpc('gravar_itens_orcamento', {
+    p_licitacao_id: licitacaoId,
+    p_extracao_id: extracaoId,
+    p_itens: montagem.itens,
+  });
+  if (gravErr) return { error: `Falha ao gravar itens: ${gravErr.message}` };
+
+  // 2) Só depois marca a revisão (json_corrigido + quem revisou).
   const { error: extrErr } = await admin
     .from('extracoes_ocr')
     .update({
@@ -278,119 +298,7 @@ export async function saveExtractionEdits(
     })
     .eq('id', extracaoId)
     .eq('licitacao_id', licitacaoId);
-  if (extrErr) return { error: `Falha ao salvar revisão: ${extrErr.message}` };
-
-  // 2) Re-popula composicoes_extraidas (cascade limpa composicao_propria_itens)
-  const { error: delErr } = await admin
-    .from('composicoes_extraidas')
-    .delete()
-    .eq('licitacao_id', licitacaoId)
-    .eq('extracao_id', extracaoId);
-  if (delErr) return { error: `Falha ao limpar composições antigas: ${delErr.message}` };
-
-  // Mesmo padrão do extracao-edital (Edge Function) e importarJsonManual:
-  // item_codigo duplicado no JSON editado (blocos/etapas que repetem
-  // numeração, ou edição manual do orçamentista introduzindo um código já
-  // usado) colide com UNIQUE(licitacao_id, item_codigo) e derruba o
-  // INSERT inteiro. Desambigua com sufixo "#N" antes de gravar.
-  const codigoVistoEdicao = new Map<string, number>();
-  const composicoesRows = jsonCorrigido.itens.map((item, idx) => {
-    const fonteNormalizada = normalizeFonte(item.fonte);
-    const adaptCheck = detectarCodigoAdaptado(fonteNormalizada, item.codigo);
-    const fonteFinal = adaptCheck.reclassificarComoPropria ? 'PROPRIA' : fonteNormalizada;
-
-    const ocorrencia = (codigoVistoEdicao.get(item.item_codigo) ?? 0) + 1;
-    codigoVistoEdicao.set(item.item_codigo, ocorrencia);
-    const itemCodigoFinal =
-      ocorrencia > 1 ? `${item.item_codigo}#${ocorrencia}` : item.item_codigo;
-
-    let metadata: Record<string, unknown> = {};
-    if (item.fonte && fonteNormalizada === 'OUTRA' && item.fonte.toUpperCase() !== 'OUTRA') {
-      metadata = { fonte_original: item.fonte };
-    }
-    if (adaptCheck.reclassificarComoPropria) {
-      metadata = {
-        ...metadata,
-        fonte_original: item.fonte ?? null,
-        codigo_original: item.codigo ?? null,
-        reclassificada_motivo: adaptCheck.motivo,
-      };
-    }
-    if (ocorrencia > 1) {
-      metadata = { ...metadata, item_codigo_original: item.item_codigo };
-    }
-    return {
-      licitacao_id: licitacaoId,
-      extracao_id: extracaoId,
-      item_codigo: itemCodigoFinal,
-      item_nivel: item.nivel,
-      item_pai_codigo: item.pai,
-      tipo_linha: item.tipo,
-      codigo: item.codigo,
-      fonte: fonteFinal,
-      descricao: item.descricao,
-      unidade: item.unidade,
-      quantidade: item.quantidade,
-      preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
-      preco_unitario_com_bdi: item.preco_unitario_com_bdi,
-      preco_total: item.preco_total,
-      ordem: idx,
-      metadata,
-    };
-  });
-
-  if (composicoesRows.length > 0) {
-    // upsert (não insert puro): protege contra sobra de linhas de outro
-    // extracao_id pra mesma licitação, que o DELETE acima (escopado por
-    // extracao_id) não alcança.
-    const { error: insErr } = await admin
-      .from('composicoes_extraidas')
-      .upsert(composicoesRows, { onConflict: 'licitacao_id,item_codigo' });
-    if (insErr) return { error: `Falha ao reinserir composições: ${insErr.message}` };
-  }
-
-  // 3) Re-insere os sub-itens das composições próprias.
-  // Pareado por índice (ordem 0..n-1), não por item_codigo — códigos podem
-  // ter sido desambiguados acima e deixar de ser únicos por si só.
-  const { data: persistidas, error: relerErr } = await admin
-    .from('composicoes_extraidas')
-    .select('id')
-    .eq('licitacao_id', licitacaoId)
-    .eq('extracao_id', extracaoId)
-    .order('ordem');
-  if (relerErr || !persistidas) {
-    return { error: 'Falha ao reler composições.' };
-  }
-
-  const subRows: Array<Record<string, unknown>> = [];
-  for (let itemIdx = 0; itemIdx < jsonCorrigido.itens.length; itemIdx++) {
-    const item = jsonCorrigido.itens[itemIdx];
-    if (item.fonte !== 'PROPRIA' || !item.composicao_propria?.itens) continue;
-    const compId = persistidas[itemIdx]?.id as string | undefined;
-    if (!compId) continue;
-    item.composicao_propria.itens.forEach((sub, i) => {
-      subRows.push({
-        composicao_extraida_id: compId,
-        classe: sub.classe,
-        codigo: sub.codigo ?? null,
-        fonte: sub.fonte,
-        descricao: sub.descricao,
-        unidade: sub.unidade ?? null,
-        coeficiente: sub.coeficiente,
-        preco_unitario: sub.preco_unitario ?? null,
-        preco_total: sub.preco_unitario != null
-          ? sub.coeficiente * sub.preco_unitario
-          : null,
-        ordem: i,
-      });
-    });
-  }
-  if (subRows.length > 0) {
-    const { error: subErr } = await admin
-      .from('composicao_propria_itens')
-      .insert(subRows);
-    if (subErr) return { error: `Falha ao gravar sub-itens: ${subErr.message}` };
-  }
+  if (extrErr) return { error: `Itens gravados, mas falhou ao marcar a revisão: ${extrErr.message}` };
 
   revalidatePath(`/licitacoes/${licitacaoId}`);
   return { ok: true };
@@ -482,8 +390,12 @@ function validateManualJson(raw: unknown): ManualJson {
 }
 
 function stripCodeFences(s: string): string {
-  const m = s.match(/```(?:json)?\s*([\s\S]*?)```/);
-  return m ? m[1].trim() : s.trim();
+  // Aceita bloco sem a cerca de fechamento (resposta de LLM cortada).
+  const t = s.trim();
+  const ini = t.indexOf('```');
+  if (ini < 0) return t;
+  const m = t.slice(ini).match(/^```(?:json)?\s*([\s\S]*?)(?:```|$)/);
+  return m ? m[1].trim() : t;
 }
 
 /**
@@ -591,30 +503,117 @@ function tryParseTruncatedJSON(raw: string): {
 
 // Valores aceitos pelo enum `fonte_referencia` no Postgres. Manter
 // sincronizado com a migration de bases (SQL ALTER TYPE ADD VALUE).
-const FONTES_VALIDAS = new Set([
-  'SINAPI', 'SICRO', 'SICRO3', 'SEINFRA', 'ORSE', 'SBC', 'PROPRIA', 'OUTRA',
-  'SEDOP', 'SETOP', 'EMBASA', 'FDE', 'CPOS', 'SUDECAP', 'IOPES', 'AGESUL',
-  'EMOP', 'SCO', 'DERPR', 'CAEMA', 'CAERN', 'COMPESA', 'SIURB', 'AGETOP', 'MAPP',
-]);
-
-/** Normaliza `fonte` do JSON extraído pra um valor aceito pelo enum do banco.
- * Aceita variantes comuns vindas do LLM (SICRO/SICRO3, SICRO2 antigo, etc) e
- * cai em "OUTRA" como fallback defensivo pra não quebrar o insert. */
+// Mesmas regras da Edge Function (lib/fonte.ts é cópia de
+// supabase/functions/_shared/fonte.ts; o teste garante que não divergem).
 function normalizeFonte(raw: string | null | undefined): string | null {
-  if (raw == null) return null;
-  const u = String(raw).toUpperCase().trim();
-  if (!u) return null;
-  // Normalizações conhecidas
-  if (u === 'SICRO2' || u === 'SICRO 2') return 'SICRO';
-  if (u.startsWith('SICRO')) return u.includes('3') ? 'SICRO3' : 'SICRO';
-  if (u.startsWith('AGETOP')) return 'AGETOP';
-  if (u.startsWith('SIURB')) return 'SIURB';
-  // Aceita direto se está no enum
-  if (FONTES_VALIDAS.has(u)) return u;
-  // Fallback defensivo: bancos desconhecidos viram OUTRA pro insert
-  // não quebrar. Edge Function depois loga warning específico no
-  // cadastro pra o usuário ver no painel.
-  return 'OUTRA';
+  return normalizarFonte(raw).fonte;
+}
+
+interface SubitemEntrada {
+  classe?: string | null;
+  codigo?: string | null;
+  fonte?: string | null;
+  descricao?: string | null;
+  unidade?: string | null;
+  coeficiente?: number | string | null;
+  preco_unitario?: number | string | null;
+}
+
+interface ItemEntrada {
+  item_codigo: string;
+  nivel: number;
+  pai: string | null;
+  tipo: 'grupo' | 'servico';
+  codigo: string | null;
+  fonte: string | null;
+  descricao: string;
+  unidade: string | null;
+  quantidade: number | null;
+  preco_unitario_sem_bdi: number | null;
+  preco_unitario_com_bdi: number | null;
+  preco_total: number | null;
+  composicao_propria?: { itens?: SubitemEntrada[] } | null;
+}
+
+/**
+ * Converte itens (revisão manual ou JSON importado) no formato do RPC
+ * gravar_itens_orcamento, que grava tudo numa transação. Regras:
+ * - fonte normalizada pelo enum; desconhecida vira OUTRA com o original na metadata;
+ * - código adaptado (sufixo -A, "COMPOSIÇÃO 07"...) vira PROPRIA;
+ * - subitens seguem qualquer item cuja fonte FINAL seja PROPRIA (antes só
+ *   passavam se o texto fosse exatamente "PROPRIA" e se perdiam em
+ *   "Própria", "CPU" ou itens reclassificados);
+ * - item_codigo repetido recebe sufixo #N.
+ */
+function montarItensGravacao(itens: ItemEntrada[]) {
+  const vistos = new Map<string, number>();
+  let reclassificadas = 0;
+  let subitensDescartados = 0;
+  const out = itens.map((item) => {
+    const fonteNormalizada = normalizeFonte(item.fonte);
+    const adapt = detectarCodigoAdaptado(fonteNormalizada, item.codigo);
+    const fonteFinal = adapt.reclassificarComoPropria ? 'PROPRIA' : fonteNormalizada;
+    if (adapt.reclassificarComoPropria) reclassificadas++;
+
+    const n = (vistos.get(item.item_codigo) ?? 0) + 1;
+    vistos.set(item.item_codigo, n);
+
+    const metadata: Record<string, unknown> = {};
+    if (item.fonte && fonteNormalizada === 'OUTRA' && item.fonte.toUpperCase() !== 'OUTRA') {
+      metadata.fonte_original = item.fonte;
+    }
+    if (adapt.reclassificarComoPropria) {
+      metadata.fonte_original = item.fonte ?? null;
+      metadata.codigo_original = item.codigo ?? null;
+      metadata.reclassificada_motivo = adapt.motivo;
+    }
+    if (n > 1) metadata.item_codigo_original = item.item_codigo;
+
+    const subitens: Array<Record<string, unknown>> = [];
+    if (fonteFinal === 'PROPRIA') {
+      for (const sub of item.composicao_propria?.itens ?? []) {
+        const coef = sub.coeficiente == null || sub.coeficiente === '' ? NaN : Number(sub.coeficiente);
+        const descricao = String(sub.descricao ?? '').trim();
+        if (!Number.isFinite(coef) || !descricao) {
+          subitensDescartados++;
+          continue;
+        }
+        const pu = sub.preco_unitario == null || sub.preco_unitario === '' ? null : Number(sub.preco_unitario);
+        subitens.push({
+          classe: normalizeClasse(sub.classe),
+          codigo: sub.codigo ? String(sub.codigo) : null,
+          fonte: normalizeFonte(sub.fonte) ?? 'OUTRA',
+          descricao,
+          unidade: sub.unidade ? String(sub.unidade) : null,
+          coeficiente: coef,
+          preco_unitario: pu != null && Number.isFinite(pu) ? pu : null,
+        });
+      }
+    }
+
+    return {
+      item_codigo: n > 1 ? `${item.item_codigo}#${n}` : item.item_codigo,
+      item_nivel: item.nivel,
+      item_pai_codigo: item.pai,
+      tipo_linha: item.tipo,
+      codigo: item.codigo,
+      fonte: fonteFinal,
+      descricao: item.descricao,
+      unidade: item.unidade,
+      quantidade: item.quantidade,
+      preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
+      preco_unitario_com_bdi: item.preco_unitario_com_bdi,
+      preco_total: item.preco_total,
+      metadata,
+      subitens,
+    };
+  });
+  return {
+    itens: out,
+    reclassificadas,
+    subitensDescartados,
+    totalSubitens: out.reduce((s, i) => s + i.subitens.length, 0),
+  };
 }
 
 export async function importarExtracaoManual(
@@ -688,35 +687,8 @@ export async function importarExtracaoManual(
     return { error: 'Suba pelo menos um arquivo antes de importar o JSON.' };
   }
 
-  // Limpa extrações antigas — ORDEM IMPORTA porque composicoes_extraidas
-  // referencia extracoes_ocr com NO ACTION (não CASCADE). Apagar composicoes
-  // primeiro também CASCADE-deleta composicao_propria_itens.
-  // Sem isso, a DELETE em extracoes_ocr falha com FK 23503 e a action segue
-  // ignorando o erro → INSERT em composicoes_extraidas colide com UNIQUE
-  // (licitacao_id, item_codigo) → ação fica em loop/timeout silencioso.
-  const { error: delCompsErr } = await admin
-    .from('composicoes_extraidas')
-    .delete()
-    .eq('licitacao_id', licitacaoId);
-  if (delCompsErr) {
-    console.error('[importar] delete composicoes_extraidas FAILED', delCompsErr);
-    return {
-      error: `Falha ao limpar composições antigas: ${delCompsErr.message}`,
-    };
-  }
-  const { error: delExtrErr } = await admin
-    .from('extracoes_ocr')
-    .delete()
-    .eq('licitacao_id', licitacaoId);
-  if (delExtrErr) {
-    console.error('[importar] delete extracoes_ocr FAILED', delExtrErr);
-    return {
-      error: `Falha ao limpar extrações antigas: ${delExtrErr.message}`,
-    };
-  }
-  console.log('[importar] cleared old extracoes + composicoes', {
-    ms: Date.now() - t0,
-  });
+  // Extrações anteriores ficam no histórico (antes eram apagadas). Os itens
+  // da licitação são substituídos de uma vez pelo RPC transacional abaixo.
 
   // Atualiza campos do cabeçalho na licitação (BDI, bases, municipio, etc.).
   // Faltava: sem isso, orcafascio-cadastrar-edital builda grupos sem municipio
@@ -745,8 +717,8 @@ export async function importarExtracaoManual(
       municipio: cabecalho.municipio ?? null,
       uf,
       orgao_licitante: cabecalho.orgao ?? null,
-      bdi_referencia_edital: bdiNum,
-      leis_sociais_referencia: leisNum,
+      ...(bdiNum != null && Number.isFinite(bdiNum) ? { bdi_referencia_edital: bdiNum } : {}),
+      ...(leisNum != null && Number.isFinite(leisNum) ? { leis_sociais_referencia: leisNum } : {}),
       ...(bases && bases.length > 0 ? { bases_referencia: bases } : {}),
     })
     .eq('id', licitacaoId);
@@ -760,7 +732,7 @@ export async function importarExtracaoManual(
       arquivo_id: arquivoId,
       llm_provider: meta.provider,
       llm_model: meta.model,
-      prompt_versao: 'pavcon-extracao-edital-v1',
+      prompt_versao: 'pavcon-extracao-manual',
       status: 'sucesso',
       json_extraido: parsed,
       tokens_input: 0,
@@ -778,145 +750,29 @@ export async function importarExtracaoManual(
   const extracaoId = extr.id as string;
   console.log('[importar] extracao_ocr created', { ms: Date.now() - t0, extracaoId });
 
-  // Insere composicoes_extraidas — fonte normalizada pelo enum + detecção
-  // automática de códigos adaptados (SINAPI/ORSE com sufixo "-ADAP", "-A",
-  // "adaptado" OU texto literal "COMPOSIÇÃO XX"): reclassifica como PROPRIA
-  // pra criar uma composição própria no MyBase em vez de tentar resolver
-  // um code inexistente que zera o preço.
-  let reclassificadas = 0;
-
-  // Mesmo padrão do extracao-edital (Edge Function): planilhas com múltiplos
-  // blocos/etapas às vezes repetem item_codigo entre blocos, e o LLM usado
-  // pra gerar o JSON manual (NotebookLM/Claude) também pode repetir um
-  // código por erro de leitura. Como composicoes_extraidas tem
-  // UNIQUE(licitacao_id, item_codigo), duplicata dentro do lote derrubava o
-  // INSERT inteiro. Desambigua com sufixo "#N" antes de gravar.
-  const codigoOcorrenciaManual = new Map<string, number>();
-  const codigosDuplicadosManual = new Set<string>();
-  for (const item of parsed.itens) {
-    const n = (codigoOcorrenciaManual.get(item.item_codigo) ?? 0) + 1;
-    codigoOcorrenciaManual.set(item.item_codigo, n);
-    if (n > 1) codigosDuplicadosManual.add(item.item_codigo);
-  }
-  if (codigosDuplicadosManual.size > 0) {
-    console.log(`[importar] item_codigo duplicado no JSON manual, desambiguado: ${[...codigosDuplicadosManual].join(', ')}`);
-  }
-
-  const codigoVistoManual = new Map<string, number>();
-  const compRows = parsed.itens.map((item, idx) => {
-    const fonteNormalizada = normalizeFonte(item.fonte);
-    const adaptCheck = detectarCodigoAdaptado(fonteNormalizada, item.codigo);
-    const fonteFinal = adaptCheck.reclassificarComoPropria ? 'PROPRIA' : fonteNormalizada;
-    if (adaptCheck.reclassificarComoPropria) reclassificadas++;
-
-    const ocorrencia = (codigoVistoManual.get(item.item_codigo) ?? 0) + 1;
-    codigoVistoManual.set(item.item_codigo, ocorrencia);
-    const itemCodigoFinal =
-      ocorrencia > 1 ? `${item.item_codigo}#${ocorrencia}` : item.item_codigo;
-
-    // Metadata: rastreabilidade pra fonte original quando reclassificamos
-    let metadata: Record<string, unknown> = {};
-    if (item.fonte && fonteNormalizada === 'OUTRA' && item.fonte.toUpperCase() !== 'OUTRA') {
-      metadata = { fonte_original: item.fonte };
-    }
-    if (adaptCheck.reclassificarComoPropria) {
-      metadata = {
-        ...metadata,
-        fonte_original: item.fonte ?? null,
-        codigo_original: item.codigo ?? null,
-        reclassificada_motivo: adaptCheck.motivo,
-      };
-    }
-    if (ocorrencia > 1) {
-      metadata = { ...metadata, item_codigo_original: item.item_codigo };
-    }
-
-    return {
-      licitacao_id: licitacaoId,
-      extracao_id: extracaoId,
-      item_codigo: itemCodigoFinal,
-      item_nivel: item.nivel,
-      item_pai_codigo: item.pai,
-      tipo_linha: item.tipo,
-      codigo: item.codigo,
-      fonte: fonteFinal,
-      descricao: item.descricao,
-      unidade: item.unidade,
-      quantidade: item.quantidade,
-      preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
-      preco_unitario_com_bdi: item.preco_unitario_com_bdi,
-      preco_total: item.preco_total,
-      ordem: idx,
-      metadata,
-    };
+  // Itens + subitens das composições próprias numa transação só.
+  const montagem = montarItensGravacao(parsed.itens as unknown as ItemEntrada[]);
+  const { data: gravado, error: gravErr } = await admin.rpc('gravar_itens_orcamento', {
+    p_licitacao_id: licitacaoId,
+    p_extracao_id: extracaoId,
+    p_itens: montagem.itens,
   });
-  if (reclassificadas > 0) {
-    console.log(`[importar] ${reclassificadas} items reclassificados de SINAPI/ORSE pra PROPRIA por sufixo de adaptação`);
+  if (gravErr) {
+    console.error('[importar] gravar_itens_orcamento FAILED', gravErr);
+    await admin
+      .from('extracoes_ocr')
+      .update({ status: 'falha', erro_detalhe: `Falha ao gravar itens: ${gravErr.message}`.slice(0, 2000) })
+      .eq('id', extracaoId);
+    return { error: `Falha ao gravar os itens: ${gravErr.message}` };
   }
-  // upsert (não insert puro): se a limpeza acima (delete composicoes_extraidas)
-  // não pegar tudo por algum motivo, sobrescreve em vez de colidir com a
-  // mesma unique constraint (licitacao_id, item_codigo).
-  const { error: cErr } = await admin
-    .from('composicoes_extraidas')
-    .upsert(compRows, { onConflict: 'licitacao_id,item_codigo' });
-  if (cErr) {
-    console.error('[importar] composicoes_extraidas insert FAILED', cErr);
-    return { error: `Falha ao gravar composicoes_extraidas: ${cErr.message}` };
-  }
-  // Pareado por índice (ordem 0..n-1), não por item_codigo — códigos podem
-  // ter sido desambiguados acima e deixar de ser únicos por si só.
-  const { data: persistidas, error: persistErr } = await admin
-    .from('composicoes_extraidas')
-    .select('id')
-    .eq('licitacao_id', licitacaoId)
-    .eq('extracao_id', extracaoId)
-    .order('ordem');
-  if (persistErr || !persistidas) {
-    console.error('[importar] releitura composicoes_extraidas FAILED', persistErr);
-    return { error: `Falha ao reler composicoes_extraidas: ${persistErr?.message}` };
-  }
-  console.log('[importar] composicoes inseridas', {
+  const compRows = montagem.itens;
+  const subRows = { length: montagem.totalSubitens };
+  console.log('[importar] itens gravados', {
     ms: Date.now() - t0,
-    count: persistidas.length,
+    gravado,
+    reclassificadas: montagem.reclassificadas,
+    subitens_descartados: montagem.subitensDescartados,
   });
-
-  // Insere composicao_propria_itens
-  const subRows: Array<Record<string, unknown>> = [];
-  for (let itemIdx = 0; itemIdx < parsed.itens.length; itemIdx++) {
-    const item = parsed.itens[itemIdx];
-    if (item.fonte !== 'PROPRIA' || !item.composicao_propria?.itens) continue;
-    const compId = persistidas[itemIdx]?.id as string | undefined;
-    if (!compId) continue;
-    item.composicao_propria.itens.forEach((sub, i) => {
-      subRows.push({
-        composicao_extraida_id: compId,
-        classe: sub.classe,
-        codigo: sub.codigo ?? null,
-        fonte: sub.fonte,
-        descricao: sub.descricao,
-        unidade: sub.unidade ?? null,
-        coeficiente: sub.coeficiente,
-        preco_unitario: sub.preco_unitario ?? null,
-        preco_total: sub.preco_unitario != null
-          ? sub.coeficiente * sub.preco_unitario
-          : null,
-        ordem: i,
-      });
-    });
-  }
-  if (subRows.length > 0) {
-    const { error: subErr } = await admin
-      .from('composicao_propria_itens')
-      .insert(subRows);
-    if (subErr) {
-      console.error('[importar] composicao_propria_itens insert FAILED', subErr);
-      return { error: `Falha ao gravar sub-itens: ${subErr.message}` };
-    }
-    console.log('[importar] sub-itens inseridos', {
-      ms: Date.now() - t0,
-      count: subRows.length,
-    });
-  }
 
   // Transições: rascunho/aguardando_extracao → extraindo → extracao_concluida → aguardando_revisao_humana
   if (licitacao.status === 'rascunho') {
