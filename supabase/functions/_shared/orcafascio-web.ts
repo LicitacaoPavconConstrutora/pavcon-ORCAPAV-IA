@@ -308,7 +308,7 @@ export async function authenticateOrcafascioWeb(
       provider: 'orcafascio',
       endpoint: LOGIN_SUBMIT_URL,
       metodo_http: 'POST',
-      request_payload: { email: credentialEmail, password, field_email: fieldEmail, field_password: fieldPassword },
+      request_payload: { email: credentialEmail, field_email: fieldEmail, field_password: fieldPassword },
       response_status: null,
       response_payload: { network_error: msg },
       duracao_ms: Date.now() - startedAt,
@@ -329,7 +329,6 @@ export async function authenticateOrcafascioWeb(
     metodo_http: 'POST',
     request_payload: {
       email: credentialEmail,
-      password,
       field_email: fieldEmail,
       field_password: fieldPassword,
     },

@@ -336,10 +336,19 @@ export async function updateLeisSociais(
  * É preciso enviar o form COMPLETO pra updateBases — mandar só alguns campos
  * faz o Rails crashar com 500 (controller itera sobre todos os bancos
  * conhecidos e quebra se faltar param). */
+interface FormBases {
+  banks: string[];
+  defaults: Record<string, { data?: string; estado?: string }>;
+  /** Todas as opções de cada select (versões e UFs disponíveis). */
+  opcoes: Record<string, { data: string[]; estado: string[] }>;
+  /** Bancos com o checkbox "exibir relatório" marcado (= ativos no orçamento). */
+  ativos: string[];
+}
+
 async function fetchBasesFormDefaults(
   ctx: OpContext,
   budgetId: string,
-): Promise<{ banks: string[]; defaults: Record<string, { data?: string; estado?: string }> }> {
+): Promise<FormBases> {
   const r = await fetch(`${BASE}/orc/orcamentos/${budgetId}`, {
     method: 'GET',
     headers: {
@@ -362,6 +371,7 @@ async function fetchBasesFormDefaults(
   const form = m[0];
   const banks = new Set<string>();
   const defaults: Record<string, { data?: string; estado?: string }> = {};
+  const opcoes: Record<string, { data: string[]; estado: string[] }> = {};
   // Orçafascio mistura aspas simples e duplas no HTML. Aceita as duas.
   const Q = `["']`;
   const selectRe = new RegExp(
@@ -375,37 +385,100 @@ async function fetchBasesFormDefaults(
     const optionsHtml = sm[3];
     const selectedRe = new RegExp(`<option[^>]*value=${Q}([^"']+)${Q}[^>]*selected`);
     const firstRe = new RegExp(`<option[^>]*value=${Q}([^"']+)${Q}`);
+    const todasRe = new RegExp(`<option[^>]*value=${Q}([^"']+)${Q}`, 'g');
     const value = optionsHtml.match(selectedRe)?.[1] ?? optionsHtml.match(firstRe)?.[1];
     if (!value) continue;
     banks.add(bank);
     if (!defaults[bank]) defaults[bank] = {};
     defaults[bank][field] = value;
+    if (!opcoes[bank]) opcoes[bank] = { data: [], estado: [] };
+    let om: RegExpExecArray | null;
+    while ((om = todasRe.exec(optionsHtml)) !== null) opcoes[bank][field].push(om[1]);
   }
   // Também coleta nomes dos bancos via checkboxes (caso algum banco só tenha relatorio)
   const cbRe = new RegExp(
-    `<input[^>]+type=${Q}checkbox${Q}[^>]+name=${Q}([^"']+?)_exibir_relatorio${Q}`,
+    `<input[^>]+type=${Q}checkbox${Q}[^>]+name=${Q}([^"']+?)_exibir_relatorio${Q}[^>]*>`,
     'g',
   );
+  const ativos: string[] = [];
   while ((sm = cbRe.exec(form)) !== null) {
     banks.add(sm[1]);
+    if (/\bchecked\b/i.test(sm[0])) ativos.push(sm[1]);
   }
-  return { banks: Array.from(banks), defaults };
+  return { banks: Array.from(banks), defaults, opcoes, ativos };
+}
+
+/** "MM/AAAA" → número comparável (AAAAMM); outros formatos → null. */
+function chaveMesAno(v: string): number | null {
+  const m = v.match(/^(\d{1,2})\/(\d{4})$/);
+  return m ? Number(m[2]) * 100 + Number(m[1]) : null;
+}
+
+/**
+ * Escolhe uma versão que EXISTE no select do Orçafascio. Pedido que não
+ * existe (ex.: ORSE 08/2026 quando a última é 07/2026) era aceito em silêncio
+ * pelo form e o banco ficava fora do orçamento — e todos os itens dele junto.
+ */
+function escolherVersao(
+  pedida: string | undefined,
+  disponiveis: string[],
+  padrao: string | undefined,
+): { usada: string | undefined; motivo: string | null } {
+  if (disponiveis.length === 0) return { usada: pedida ?? padrao, motivo: null };
+  if (pedida && disponiveis.includes(pedida)) return { usada: pedida, motivo: null };
+  // Mesmo valor com zero à esquerda diferente ("7/2026" vs "07/2026", "28" vs "028").
+  if (pedida) {
+    const norm = (x: string) => x.replace(/^0+/, '').replace(/\/0+/, '/');
+    const igual = disponiveis.find((d) => norm(d) === norm(pedida));
+    if (igual) return { usada: igual, motivo: null };
+  }
+  const alvo = pedida ? chaveMesAno(pedida) : null;
+  if (alvo != null) {
+    const anteriores = disponiveis
+      .map((d) => ({ d, k: chaveMesAno(d) }))
+      .filter((x): x is { d: string; k: number } => x.k != null && x.k <= alvo)
+      .sort((a, b) => b.k - a.k);
+    if (anteriores.length > 0) {
+      return { usada: anteriores[0].d, motivo: `versão ${pedida} não existe no Orçafascio; usada a anterior mais próxima (${anteriores[0].d})` };
+    }
+  }
+  const usada = padrao ?? disponiveis[0];
+  return {
+    usada,
+    motivo: pedida
+      ? `versão ${pedida} não existe no Orçafascio; usada ${usada}`
+      : `edital não informa a versão; usada ${usada}`,
+  };
+}
+
+export interface ResultadoBases {
+  /** Bancos pedidos que ficaram ativos no orçamento (relido do form). */
+  ativos: string[];
+  /** Bancos pedidos que NÃO ficaram ativos. */
+  nao_ativados: string[];
+  /** Versões trocadas porque a pedida não existe. */
+  ajustes: Array<{ banco: string; pedida: string | null; usada: string | null; motivo: string }>;
+  /** Versão efetivamente enviada por banco. */
+  versoes: Record<string, string | null>;
 }
 
 /** Atualiza bases (bancos de referência: SINAPI/SICRO3/ORSE/...).
  * Faz GET no orçamento pra ler defaults de todos os bancos, e MERGE com
  * os overrides em `input.bancos`. Submete o form COMPLETO (~70 campos) —
- * Orçafascio retorna 500 se receber só parte dos bancos. */
+ * Orçafascio retorna 500 se receber só parte dos bancos. Depois relê o form
+ * e informa quais bancos realmente ficaram ativos. */
 export async function updateBases(
   ctx: OpContext,
   budgetId: string,
   input: BasesInput,
-): Promise<void> {
-  const { banks: allBanks, defaults } = await fetchBasesFormDefaults(ctx, budgetId);
+): Promise<ResultadoBases> {
+  const { banks: allBanks, defaults, opcoes } = await fetchBasesFormDefaults(ctx, budgetId);
 
   const overridesByName = new Map<string, BasesInput['bancos'][number]>();
   for (const b of input.bancos) overridesByName.set(b.nome, b);
 
+  const ajustes: ResultadoBases['ajustes'] = [];
+  const versoes: Record<string, string | null> = {};
   const data: Record<string, string> = {
     // Radio com valor JSON-stringified (não 1/0). Default: atualiza tudo.
     atualizar_composicoes: input.atualizar_composicoes !== false
@@ -419,14 +492,27 @@ export async function updateBases(
     data[`${bank}_exibir_relatorio`] = override
       ? override.exibir_relatorio !== false ? 'true' : 'false'
       : 'false';
-    // estado: usa override se tiver, senão default do form (só se o select existe)
-    const estado = override?.estado ?? def.estado;
+    // estado: usa override se tiver (e existir no select), senão default do form
+    let estado = override?.estado ?? def.estado;
+    const ufs = opcoes[bank]?.estado ?? [];
+    if (estado && ufs.length > 0 && !ufs.includes(estado)) estado = def.estado;
     if (estado) data[`${bank}_estado`] = estado;
-    // data: usa override se tiver, senão default do form
-    const dataValue = override?.data ?? def.data;
+    // data: só versões que existem no select
+    let dataValue = def.data;
+    if (override) {
+      const esc = escolherVersao(override.data || undefined, opcoes[bank]?.data ?? [], def.data);
+      dataValue = esc.usada;
+      versoes[bank] = esc.usada ?? null;
+      if (esc.motivo) ajustes.push({ banco: bank, pedida: override.data || null, usada: esc.usada ?? null, motivo: esc.motivo });
+    }
     if (dataValue) data[`${bank}_data`] = dataValue;
     if (override?.rounding_option != null) {
       data[`${bank}_rounding_option`] = String(override.rounding_option);
+    }
+  }
+  for (const b of input.bancos) {
+    if (!allBanks.includes(b.nome)) {
+      ajustes.push({ banco: b.nome, pedida: b.data || null, usada: null, motivo: 'banco não existe no formulário de bases do Orçafascio' });
     }
   }
 
@@ -436,6 +522,22 @@ export async function updateBases(
     data,
     'updateBases',
   );
+
+  // Relê: o form aceita valores inválidos sem erro e simplesmente não ativa
+  // o banco. Só dá pra saber relendo.
+  let ativosAgora: string[] = [];
+  try {
+    ativosAgora = (await fetchBasesFormDefaults(ctx, budgetId)).ativos;
+  } catch {
+    ativosAgora = [];
+  }
+  const pedidos = input.bancos.map((b) => b.nome);
+  return {
+    ativos: pedidos.filter((n) => ativosAgora.includes(n)),
+    nao_ativados: ativosAgora.length > 0 ? pedidos.filter((n) => !ativosAgora.includes(n)) : [],
+    ajustes,
+    versoes,
+  };
 }
 
 /**
@@ -540,6 +642,226 @@ export async function ajustarValor(
     },
     'ajustarValor',
   );
+}
+
+/** Resultado cru de um POST de formulário, sem interpretar o status. */
+export interface RespostaForm {
+  status: number;
+  location: string | null;
+  texto: string;
+}
+
+async function postFormCru(
+  ctx: OpContext,
+  path: string,
+  formData: Record<string, string>,
+  endpointLabel: string,
+): Promise<RespostaForm> {
+  const url = path.startsWith('http') ? path : `${BASE}${path}`;
+  const startedAt = Date.now();
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Cookie: ctx.session.cookie_header,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Accept: 'text/html,application/xhtml+xml',
+      Origin: BASE,
+      Referer: `${BASE}/orc/orcamentos`,
+      'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+    },
+    body: new URLSearchParams({ utf8: '✓', authenticity_token: ctx.csrfToken, ...formData }).toString(),
+    redirect: 'manual',
+  });
+  const texto = await response.text();
+  const location = response.headers.get('location');
+  await logIntegration(ctx.admin, {
+    user_id: ctx.callerUserId,
+    licitacao_id: ctx.licitacaoId ?? null,
+    provider: 'orcafascio',
+    endpoint: url,
+    metodo_http: 'POST',
+    request_payload: { operacao: endpointLabel, field_names: Object.keys(formData) },
+    response_status: response.status,
+    response_payload: { location, raw: texto.slice(0, 500) },
+    duracao_ms: Date.now() - startedAt,
+    trace_id: ctx.traceId ?? null,
+  });
+  return { status: response.status, location, texto };
+}
+
+/**
+ * "Ajustar valor" com checagem estrita. O Rails do Orçafascio responde 302
+ * quando o ajuste é aplicado; 200 com HTML significa que ele devolveu o
+ * formulário (ajuste NÃO aplicado), e 302 para /login é sessão expirada.
+ * Lança erro em qualquer caso diferente do 302 de sucesso.
+ */
+export async function ajustarValorEstrito(
+  ctx: OpContext,
+  budgetId: string,
+  valorFinal: number,
+): Promise<RespostaForm> {
+  const r = await postFormCru(
+    ctx,
+    `/v2023/orc/orcamentos/${budgetId}/ajustar_valor_passo_2`,
+    { final_price: valorFinal.toFixed(2) },
+    'ajustarValor',
+  );
+  const loc = r.location ?? '';
+  if ((r.status === 302 || r.status === 303) && !loc.includes('/login')) return r;
+  const motivo = loc.includes('/login')
+    ? 'sessão do Orçafascio expirou durante o ajuste'
+    : r.status === 200
+      ? 'o Orçafascio devolveu a página do formulário em vez de aplicar o ajuste'
+      : `o Orçafascio respondeu ${r.status}`;
+  throw new OrcafascioV2023Error(
+    r.status,
+    `Ajustar valor não foi aplicado: ${motivo}.`,
+    { location: r.location, trecho: r.texto.slice(0, 300) },
+    `/v2023/orc/orcamentos/${budgetId}/ajustar_valor_passo_2`,
+  );
+}
+
+export interface VerificacaoBudget {
+  ok: boolean;
+  /** URL final (depois dos redirects) que abriu com 200 e contém o id. */
+  url_final: string | null;
+  passos: Array<{ url: string; status: number; location: string | null }>;
+  motivo?: string;
+}
+
+/**
+ * Confere que o orçamento abre de verdade, como o navegador do usuário
+ * abriria: segue até 5 redirects, exige 200 no fim, rejeita /login e exige
+ * que a página contenha o próprio budget_id. 3xx sozinho NÃO conta como OK
+ * (era isso que deixava passar o link que dava 404).
+ */
+export async function verificarBudgetAbre(
+  ctx: OpContext,
+  budgetId: string,
+  urls: string[] = [`/orc/orcamentos/${budgetId}`, `/v2023/orc/orcamentos/${budgetId}`],
+): Promise<VerificacaoBudget> {
+  const passos: VerificacaoBudget['passos'] = [];
+  let ultimoMotivo = 'nenhuma URL respondeu';
+  for (const inicial of urls) {
+    let url = inicial.startsWith('http') ? inicial : `${BASE}${inicial}`;
+    for (let salto = 0; salto < 5; salto++) {
+      let resp: Response;
+      try {
+        resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Cookie: ctx.session.cookie_header,
+            'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+          redirect: 'manual',
+        });
+      } catch (e) {
+        ultimoMotivo = `falha de rede: ${e instanceof Error ? e.message : String(e)}`;
+        break;
+      }
+      const location = resp.headers.get('location');
+      passos.push({ url, status: resp.status, location });
+      if (resp.status >= 300 && resp.status < 400 && location) {
+        await resp.body?.cancel();
+        if (location.includes('/login')) { ultimoMotivo = 'redirecionou para o login'; break; }
+        url = new URL(location, url).toString();
+        continue;
+      }
+      const html = await resp.text();
+      if (resp.status !== 200) { ultimoMotivo = `respondeu ${resp.status}`; break; }
+      if (!html.includes(budgetId)) { ultimoMotivo = 'página abriu mas não é deste orçamento'; break; }
+      return { ok: true, url_final: url, passos };
+    }
+  }
+  return { ok: false, url_final: null, passos, motivo: ultimoMotivo };
+}
+
+export interface ItensBudget {
+  /** null = não consegui ler (rede, sessão, formato). */
+  ok: boolean;
+  etapas: number;
+  composicoes: number;
+  /** Total com BDI que o próprio Orçafascio calculou. */
+  total_com_bdi: number | null;
+  motivo?: string;
+}
+
+/**
+ * Lê a árvore de itens do orçamento pelo mesmo endpoint que a tela do
+ * Orçafascio usa para montar a planilha (main.js → LoadBudget):
+ * GET /orc/orcamentos/lista_de_itens?id={id}. Orçamento vazio vem com
+ * "items": {}; os itens têm kind (phase|composition|…) e filhos em "items".
+ * Conferido em 22/12/2026: VARZEA BRANCA TESTE e Simplício Mendes vazios
+ * (675 bytes), orçamento cheio com 91 KB de árvore.
+ *
+ * Não usar get_report_data para isso: devolveu tipos de insumo para um
+ * orçamento sem nenhum item.
+ */
+export async function lerItensBudget(ctx: OpContext, budgetId: string): Promise<ItensBudget> {
+  try {
+    const resp = await fetch(`${BASE}/orc/orcamentos/lista_de_itens?id=${encodeURIComponent(budgetId)}`, {
+      method: 'GET',
+      headers: {
+        Cookie: ctx.session.cookie_header,
+        'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      redirect: 'manual',
+    });
+    const texto = await resp.text();
+    if (resp.status !== 200) {
+      return { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: `lista_de_itens respondeu ${resp.status}` };
+    }
+    type No = { kind?: string; items?: Record<string, No> };
+    const json = JSON.parse(texto) as { items?: Record<string, No>; prices?: { price_plus_bdi?: string } };
+    if (json.items == null || typeof json.items !== 'object') {
+      return { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: 'resposta sem a árvore de itens' };
+    }
+    let etapas = 0;
+    let composicoes = 0;
+    const visitar = (nos: Record<string, No>) => {
+      for (const no of Object.values(nos)) {
+        if (no.kind === 'phase') etapas++;
+        else if (no.kind === 'composition' || no.kind === 'resource') composicoes++;
+        if (no.items && typeof no.items === 'object') visitar(no.items);
+      }
+    };
+    visitar(json.items);
+    const total = Number(json.prices?.price_plus_bdi);
+    return { ok: true, etapas, composicoes, total_com_bdi: Number.isFinite(total) ? total : null };
+  } catch (e) {
+    return { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: e instanceof Error ? e.message.slice(0, 150) : String(e) };
+  }
+}
+
+/**
+ * O POST de itens só enfileira o lote (o Orçafascio processa depois e avisa a
+ * tela por websocket). Espera a contagem parar de mudar: retorna quando chega
+ * em `esperadas` composições, quando duas leituras seguidas com itens dão o
+ * mesmo número, ou no fim do prazo.
+ */
+export async function aguardarItensBudget(
+  ctx: OpContext,
+  budgetId: string,
+  esperadas: number,
+  prazoMs = 60_000,
+): Promise<ItensBudget> {
+  const inicio = Date.now();
+  let anterior: ItensBudget | null = null;
+  let atual: ItensBudget = { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: 'sem leitura' };
+  while (Date.now() - inicio < prazoMs) {
+    await new Promise((r) => setTimeout(r, 5000));
+    atual = await lerItensBudget(ctx, budgetId);
+    if (atual.ok && atual.composicoes >= esperadas) return atual;
+    if (
+      atual.ok && anterior?.ok && atual.composicoes > 0 &&
+      atual.composicoes === anterior.composicoes && atual.etapas === anterior.etapas
+    ) return atual;
+    anterior = atual;
+  }
+  return atual;
 }
 
 /** Gera UUID v4 — usado pra preencher base_id de itens novos */

@@ -15,59 +15,59 @@ export default async function LoginPage({
 }) {
   const params = await searchParams;
   return (
-    <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-pavcon-navy-50 via-white to-pavcon-orange-50 px-4 py-10">
-      <div className="w-full max-w-md">
-        {/* Logo Pavcon acima do card */}
-        <div className="mb-6 flex justify-center">
-          <Image
-            src="/brand/pavcon-horizontal.jpg"
-            alt="Pavcon Construtora"
-            width={224}
-            height={58}
-            priority
-            className="h-14 w-auto"
-          />
+    <main className="flex min-h-screen">
+      {/* Painel de marca — mesmo degradê da barra lateral do SGQ */}
+      <section
+        className="hidden w-[42%] flex-col justify-between p-12 lg:flex"
+        style={{ background: 'var(--degrade-lateral)' }}
+      >
+        <Image src="/brand/logo-pavcon.png" alt="Pavcon Construtora" width={129} height={98} priority />
+        <div>
+          <p className="ds-micro" style={{ color: 'var(--marca-laranja)' }}>OrçaPav AI</p>
+          <h2 className="mt-3 text-[28px] font-extrabold leading-tight tracking-tight text-white">
+            Orçamentos de licitação, do edital à proposta.
+          </h2>
+          <p className="mt-3 max-w-sm text-[13px]" style={{ color: 'var(--azul-media)' }}>
+            Extração da planilha do órgão, cadastro no Orçafascio e propostas inicial e readequada.
+          </p>
         </div>
+        <p className="text-[11px]" style={{ color: 'rgba(255,255,255,0.45)' }}>
+          © {new Date().getFullYear()} Pavcon Construtora
+        </p>
+      </section>
 
-        <div className="rounded-2xl border border-zinc-200 bg-white p-8 shadow-xl shadow-pavcon-navy/10">
-          {/* Faixa de marca no topo do card */}
-          <div className="-mt-8 mb-6 flex justify-center">
-            <span className="inline-flex items-center gap-2 rounded-full bg-pavcon-navy px-4 py-1.5 text-[11px] font-semibold uppercase tracking-widest text-white shadow-md">
-              <span className="h-1.5 w-1.5 rounded-full bg-pavcon-orange" />
-              OrçaPav AI
-            </span>
+      <section className="flex flex-1 items-center justify-center px-4 py-10">
+        <div className="w-full max-w-md">
+          <div className="mb-6 flex justify-center lg:hidden">
+            <Image src="/brand/logo-pavcon-azul.png" alt="Pavcon Construtora" width={108} height={82} priority />
           </div>
 
-          <h1 className="text-center text-2xl font-bold text-pavcon-coal">
-            Bem-vindo
-          </h1>
-          <p className="mt-1 text-center text-sm text-zinc-500">
-            Plataforma de automação de orçamentos da Pavcon Construtora.
-          </p>
+          <div className="ds-card ds-card-orange p-8">
+            <div className="ds-ph">
+              <h1 className="ds-ph-titulo">Entrar</h1>
+              <p className="ds-ph-sub">Use seu e-mail da Pavcon Construtora.</p>
+            </div>
 
-          {params.reset_sent && (
-            <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
-              Se o email existir, você vai receber um link pra redefinir a senha.
-            </div>
-          )}
-          {params.reset_ok && (
-            <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
-              Senha redefinida. Entre com a nova senha.
-            </div>
-          )}
-          {params.error && (
-            <div className="mt-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
-              {decodeURIComponent(params.error)}
-            </div>
-          )}
+            {params.reset_sent && (
+              <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+                Se o e-mail existir, você vai receber um link para redefinir a senha.
+              </div>
+            )}
+            {params.reset_ok && (
+              <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+                Senha redefinida. Entre com a nova senha.
+              </div>
+            )}
+            {params.error && (
+              <div className="mt-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+                {decodeURIComponent(params.error)}
+              </div>
+            )}
 
-          <LoginForm next={params.next ?? '/dashboard'} />
+            <LoginForm next={params.next ?? '/dashboard'} />
+          </div>
         </div>
-
-        <p className="mt-6 text-center text-[11px] text-zinc-500">
-          © {new Date().getFullYear()} Pavcon Construtora · Todos os direitos reservados
-        </p>
-      </div>
+      </section>
     </main>
   );
 }

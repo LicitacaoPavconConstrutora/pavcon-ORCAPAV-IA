@@ -1,9 +1,10 @@
-import Link from 'next/link';
-import { requireAdmin, isAdmin } from '@/lib/auth';
+import { AppShell } from '@/components/app-shell';
+import { requireAdmin, PAPEIS } from '@/lib/auth';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { formatDate } from '@/lib/utils';
 import { CreateUserForm } from './create-form';
 import { RowActions } from './row-actions';
+import { PapelSelect } from './papel-select';
 
 export const metadata = { title: 'Usuários — OrçaPav AI' };
 export const dynamic = 'force-dynamic';
@@ -27,25 +28,11 @@ export default async function UsuariosPage({
     perPage: 200,
   });
   const users = data?.users ?? [];
+  const { data: perfis } = await admin.from('profiles').select('id, role, ativo');
+  const perfilPorId = new Map((perfis ?? []).map((p) => [p.id as string, p]));
 
   return (
-    <div className="min-h-screen">
-      <header className="border-b border-zinc-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
-          <div>
-            <Link
-              href="/dashboard"
-              className="text-xs text-zinc-500 hover:text-zinc-900"
-            >
-              ← Painel
-            </Link>
-            <h1 className="text-lg font-semibold text-zinc-900">Usuários</h1>
-          </div>
-          <div className="text-xs text-zinc-500">{me.email}</div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-8 px-6 py-8">
+    <AppShell ativo="usuarios" largura="larga" titulo="Usuários" subtitulo={`Você está como ${me.email ?? '—'}`}>
         {params.error && (
           <div className="rounded-md bg-red-50 p-3 text-sm text-red-800">
             {decodeURIComponent(params.error)}
@@ -68,7 +55,7 @@ export default async function UsuariosPage({
           </div>
         )}
 
-        <section className="rounded-lg border border-zinc-200 bg-white p-6">
+        <section className="ds-card p-6">
           <h2 className="text-base font-semibold text-zinc-900">
             Criar novo usuário
           </h2>
@@ -105,7 +92,7 @@ export default async function UsuariosPage({
               <tbody className="divide-y divide-zinc-200">
                 {users.map((u) => {
                   const isMe = u.id === me.id;
-                  const userIsAdmin = isAdmin(u.email);
+                  const perfil = perfilPorId.get(u.id);
                   return (
                     <tr key={u.id} className="hover:bg-zinc-50">
                       <td className="px-4 py-3 align-top">
@@ -119,12 +106,16 @@ export default async function UsuariosPage({
                         )}
                       </td>
                       <td className="px-4 py-3 align-top">
-                        {userIsAdmin ? (
-                          <span className="inline-flex items-center rounded-full bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800">
-                            admin
-                          </span>
+                        {perfil ? (
+                          <PapelSelect
+                            userId={u.id}
+                            papel={String(perfil.role)}
+                            ativo={perfil.ativo === true}
+                            papeis={PAPEIS}
+                            isMe={isMe}
+                          />
                         ) : (
-                          <span className="text-xs text-zinc-500">comum</span>
+                          <span className="text-xs text-zinc-500">sem perfil</span>
                         )}
                       </td>
                       <td className="px-4 py-3 align-top text-zinc-500">
@@ -147,8 +138,7 @@ export default async function UsuariosPage({
             </table>
           </div>
         </section>
-      </main>
-    </div>
+    </AppShell>
   );
 }
 

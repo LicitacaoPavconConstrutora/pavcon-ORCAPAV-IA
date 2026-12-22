@@ -12,6 +12,18 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 import { createClient } from '@/lib/supabase/server';
 import { revalidatePath } from 'next/cache';
+import { exigirEdicaoLicitacao, exigirPapel } from '@/lib/auth';
+
+// Autorização: perfil ativo e editor da licitação (dono ou admin). As
+// Server Actions usam o service-role, então a checagem tem que ser aqui.
+async function negarEdicao(licitacaoId: string): Promise<string | null> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Sem permissão.';
+  }
+}
 
 interface AutoFixResult {
   ok?: boolean;
@@ -51,6 +63,8 @@ function ehCodigoAdaptado(fonte: string | null, codigo: string | null): { adapta
  *     trate como composição nova e crie no MyBase em branco)
  */
 export async function reclassificarCodesAdaptados(licitacaoId: string): Promise<AutoFixResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -110,6 +124,8 @@ export async function reclassificarCodesAdaptados(licitacaoId: string): Promise<
  * codes na tabela de mapeamentos e precisa re-rodar pra aplicar.
  */
 export async function limparMyBaseIdsPropria(licitacaoId: string): Promise<AutoFixResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -152,6 +168,8 @@ export async function definirDataBase(
   licitacaoId: string,
   dataBase: string,
 ): Promise<AutoFixResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -226,6 +244,8 @@ export async function salvarMapeamentosCodes(
     descricao?: string | null;
   }>,
 ): Promise<AutoFixResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -280,6 +300,15 @@ export async function forcarTotalOrcamentoBase(
   licitacaoId: string,
   valorTotalAlvo: number,
 ): Promise<AutoFixResult> {
+  // Forçar total muda o preço de TODOS os itens do orçamento base (fator
+  // linear). Só administrador, e nunca acima do total do edital.
+  try {
+    await exigirPapel(['admin']);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   const { data: { session } } = await supabase.auth.getSession();
@@ -340,6 +369,8 @@ export async function executarAutoFix(
   licitacaoId: string,
   tipo: string,
 ): Promise<AutoFixResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   switch (tipo) {
     case 'codes_adaptados_nao_reclassificados':
       return reclassificarCodesAdaptados(licitacaoId);

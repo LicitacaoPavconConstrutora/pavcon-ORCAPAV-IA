@@ -1,134 +1,83 @@
 // =============================================================================
-// Edge Function: extracao-edital
+// Edge Function: extracao-edital (extração por blocos de páginas)
 // =============================================================================
-// Pipeline:
-//   1. Lê arquivo de licitacao_arquivos (precisa estar em Storage 'editais')
-//   2. Valida licitacao.status (rascunho ou aguardando_extracao)
-//   3. Resolve credencial Gemini ativa (provider='gemini') e o API key do Vault
-//   4. Transição: licitacao.status = 'extraindo'
-//   5. Cria extracoes_ocr (status='processando')
-//   6. Baixa PDF do Storage, base64, manda pro Gemini 2.5 Pro
-//   7. Parseia JSON, valida shape mínimo
-//   8. Persiste:
-//        extracoes_ocr (status='sucesso', json_extraido, custo, tokens)
-//        composicoes_extraidas (uma linha por item)
-//        composicao_propria_itens (quando fonte=PROPRIA)
-//   9. Transição: 'extracao_concluida' → 'aguardando_revisao_humana'
+// Por que mudou (dez/2026): o PDF inteiro ia numa chamada só ao Gemini, que
+// batia no teto de 65.536 tokens de saída e cortava a planilha no meio — o
+// caso Igarapé São Joaquim (R$ 40,1 mi) saiu como R$ 21,2 mi, e a continuação
+// nunca rodava (exigia < 260 s; a chamada levava 307–361 s).
 //
-// Erros de qualquer etapa após (4) viram extracoes_ocr.status='falha' +
-// licitacao.status='erro'.
+// Pipeline:
+//   1. Chamada do usuário: valida permissão/estado, cria extracoes_ocr, divide
+//      cada PDF em blocos de PAGINAS_POR_BLOCO páginas (extracao_blocos) e
+//      responde 202.
+//   2. Em segundo plano, até TRABALHADORES blocos em paralelo: recorta as
+//      páginas (pdf-lib) e manda só elas ao modelo (prompt v4). Bloco cortado
+//      por limite de tokens é dividido em dois e refeito; bloco de 1 página
+//      cortado fica "parcial" (e a conferência acusa).
+//   3. Perto do limite de tempo da invocação, a função chama a si mesma
+//      ({ continuar_extracao_id }) para seguir com os blocos pendentes.
+//   4. Sem blocos pendentes: consolida (consolidar.ts), confere somas de
+//      grupos e total geral, grava tudo numa transação (gravar_itens_orcamento)
+//      e manda a licitação para revisão humana — com a extração marcada como
+//      INCOMPLETA quando os números não fecham.
 // =============================================================================
 
+import { PDFDocument } from 'https://esm.sh/pdf-lib@1.17.1';
 import { handleCorsPreflight } from '../_shared/cors.ts';
 import { errorResponse, jsonResponse } from '../_shared/json.ts';
 import {
+  assertPodeEditarLicitacao,
   getServiceRoleClient,
   HttpError,
-  requireAuthenticatedUser,
+  requireActiveUser,
 } from '../_shared/supabase.ts';
-// Edge Function usa Gemini 2.5 Pro como padrão (key cadastrada + cota free razoável).
-// Pra trocar pra Claude (Opus), basta cadastrar credencial Anthropic e mudar
-// LLM_PROVIDER abaixo pra 'anthropic' + importar de '../_shared/anthropic.ts'.
-import { callGemini, GeminiError, type GeminiPart, type GeminiTurn } from '../_shared/gemini.ts';
-import { callClaude, ClaudeError, type ClaudeContent } from '../_shared/anthropic.ts';
-import { PROMPT_VERSION, SYSTEM_PROMPT } from './prompt-v3.ts';
+import { callGemini } from '../_shared/gemini.ts';
+import { callClaude } from '../_shared/anthropic.ts';
+import { instrucaoBloco, PROMPT_VERSION, SYSTEM_PROMPT } from './prompt-v4.ts';
+import { type BlocoResultado, consolidarBlocos, stripCodeFences } from './consolidar.ts';
 
-// gemini-2.5-pro (definitivo). Tentamos 3.1-pro-preview duas vezes mas com
-// thinking mode ele estoura o cap de 400s do EdgeRuntime em PDFs reais —
-// audit log fica vazio, processo morto antes de retornar. 2.5 Pro completa
-// em 120-180s típico. JSON corrompido eventual (~10% das vezes) é tratado
-// pelas 3 camadas de recuperação (v8): JSON.parse direto + jsonrepair +
-// truncate-to-last-valid. Mais robusto pro pipeline atual.
-const GEMINI_MODEL = 'gemini-2.5-pro';
-// Claude Sonnet 5.5 ($2/$10 por M tokens). Substitui o Sonnet 4.5
-// (claude-sonnet-4-5-20250929), APOSENTADO pela Anthropic em 30/11/2026:
-// desde entao toda extracao com provider=anthropic falhava com 404.
-// O ID e exatamente este, sem sufixo de data.
-//
-// Nesta chamada nao mandamos temperature: o Sonnet 5.5 recusa com 400.
-// O pensamento fica desligado (between_tools), que e o comportamento que o
-// Sonnet 4.5 tinha aqui: uma leitura de PDF para JSON, sem ferramentas, e
-// sem pensamento o limite de max_tokens fica todo para o JSON.
-const CLAUDE_MODEL = 'claude-sonnet-5-5';
-const LLM_PROVIDER = 'gemini';
-const VALID_START_STATUSES = new Set(['rascunho', 'aguardando_extracao']);
+type Admin = ReturnType<typeof getServiceRoleClient>;
 
-// PADRÃO DETECTADO (jul/2026): orçamentos grandes (planilhas com 100+ itens,
-// ex. numeração até "17.x") estouravam o teto de maxOutputTokens (default
-// 32768 do client Gemini) — a resposta cortava no meio (finishReason=
-// MAX_TOKENS) e a camada de recuperação "truncate-to-last-valid" salvava
-// só os itens até o corte, SEM marcar a extração como falha (o
-// orçamentista via "sucesso" com uma planilha incompleta).
-// Fix: (1) sobe o teto pro máximo real do gemini-2.5-pro; (2) se AINDA
-// assim cortar, faz até MAX_CONTINUACOES chamadas extras pedindo pro
-// Gemini continuar de onde parou (reaproveitando a resposta anterior como
-// contexto multi-turn, sem reenviar os PDFs).
+const GEMINI_MODEL = Deno.env.get('GEMINI_EXTRACAO_MODEL') ?? 'gemini-2.5-pro';
+// Claude Sonnet 5.5 (mesma escolha do main, commit 880c37a): o Sonnet 4.5
+// (claude-sonnet-4-5-20250929) foi aposentado em 30/11/2026 e devolvia 404.
+// Configurável por variável para não depender de redeploy. Sem temperature:
+// o Sonnet 5.5 recusa o parâmetro com 400.
+const CLAUDE_MODEL = Deno.env.get('CLAUDE_EXTRACAO_MODEL') ?? 'claude-sonnet-5-5';
+
+const PAGINAS_POR_BLOCO = Number(Deno.env.get('EXTRACAO_PAGINAS_POR_BLOCO') ?? 6);
+const TRABALHADORES = 3;
 const GEMINI_MAX_OUTPUT_TOKENS = 65536;
-const MAX_CONTINUACOES = 3;
-// EdgeRuntime.waitUntil mantém a function viva por ~400s. Cada chamada ao
-// Gemini leva 120-180s — não vale iniciar mais uma rodada se já estamos
-// perto do teto, senão o processo morre no meio sem gravar nada.
-const TEMPO_LIMITE_CONTINUACAO_MS = 260_000;
+const GEMINI_THINKING_BUDGET = 2048;
+const CLAUDE_MAX_TOKENS = 32000;
+const MAX_TENTATIVAS_BLOCO = 3;
+// Não começa bloco novo depois disto (a invocação vive ~400 s).
+const PRAZO_NOVO_BLOCO_MS = 200_000;
+const VALID_START_STATUSES = new Set(['rascunho', 'aguardando_extracao', 'erro']);
+
+const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
+const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 
 interface RequestBody {
-  // Modo legado (1 arquivo). Continua suportado.
-  arquivo_id?: string;
-  // Modo novo (todos os arquivos da licitação). Preferido.
   licitacao_id?: string;
-  trace_id?: string;
-  // Escolha do provedor LLM. Default 'gemini' (mais barato, ~85% dos casos).
-  // 'anthropic' usa Claude Sonnet 4.5 — melhor parsing de planilhas complexas,
-  // ~5× mais caro mas raramente trunca. Requer credencial anthropic ativa.
+  arquivo_id?: string;
   provider?: 'gemini' | 'anthropic';
+  /** Uso interno: continuação disparada pela própria função. */
+  continuar_extracao_id?: string;
 }
 
-interface ExtractedItem {
-  item_codigo: string;
-  nivel: number;
-  pai: string | null;
-  tipo: 'grupo' | 'servico';
-  codigo: string | null;
-  fonte: string | null;
-  descricao: string;
-  unidade: string | null;
-  quantidade: number | null;
-  preco_unitario_sem_bdi: number | null;
-  preco_unitario_com_bdi: number | null;
-  preco_total: number | null;
-  composicao_propria?: {
-    itens: Array<{
-      classe: string;
-      codigo: string | null;
-      fonte: string;
-      descricao: string;
-      unidade: string | null;
-      coeficiente: number;
-      preco_unitario: number | null;
-    }>;
-  };
-}
-
-interface ExtractedJson {
-  cabecalho: Record<string, unknown>;
-  itens: ExtractedItem[];
-}
-
-function validateExtractedJson(obj: unknown): ExtractedJson {
-  if (!obj || typeof obj !== 'object') {
-    throw new Error('JSON do Gemini não é objeto.');
-  }
-  const o = obj as Record<string, unknown>;
-  if (!o.cabecalho || typeof o.cabecalho !== 'object') {
-    throw new Error('Faltou "cabecalho" no JSON.');
-  }
-  if (!Array.isArray(o.itens)) {
-    throw new Error('Faltou "itens" (array) no JSON.');
-  }
-  return { cabecalho: o.cabecalho as Record<string, unknown>, itens: o.itens as ExtractedItem[] };
+interface Contexto {
+  admin: Admin;
+  extracaoId: string;
+  licitacaoId: string;
+  usuarioId: string;
+  provider: 'gemini' | 'anthropic';
+  apiKey: string;
+  traceId: string;
+  inicio: number;
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {
-  // Converte sem estourar pilha (PDFs grandes).
   const chunkSize = 0x8000;
   let binary = '';
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -137,873 +86,514 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function iguaisTempoConstante(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+function emSegundoPlano(p: Promise<unknown>) {
+  // @ts-ignore EdgeRuntime é global do Supabase Edge Runtime
+  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(p);
+  else p.catch((e) => console.error('[extracao-edital] bg', e));
+}
+
+async function lerChave(admin: Admin, provider: 'gemini' | 'anthropic', usuarioId: string): Promise<string> {
+  const { data: creds, error } = await admin
+    .from('api_credentials')
+    .select('id, vault_secret_id, escopo, owner_id')
+    .eq('provider', provider)
+    .eq('ativo', true)
+    .order('escopo', { ascending: true });
+  if (error) throw new HttpError(500, `Falha ao listar credenciais ${provider}.`);
+  const cred = creds?.find((c) => c.escopo === 'organizacional' || c.owner_id === usuarioId);
+  if (!cred) throw new HttpError(422, `Nenhuma credencial ${provider} ativa cadastrada.`);
+  const { data: key, error: vErr } = await admin.rpc('read_vault_secret', { p_secret_id: cred.vault_secret_id });
+  if (vErr || typeof key !== 'string' || !key) throw new HttpError(500, `Vault não retornou a chave ${provider}.`);
+  return key;
+}
+
+// -----------------------------------------------------------------------------
+// PDFs: download + recorte de páginas (cache por invocação)
+// -----------------------------------------------------------------------------
+const cachePdf = new Map<string, Promise<PDFDocument>>();
+
+async function carregarPdf(admin: Admin, arquivoId: string): Promise<PDFDocument> {
+  if (!cachePdf.has(arquivoId)) {
+    cachePdf.set(arquivoId, (async () => {
+      const { data: arq, error } = await admin
+        .from('licitacao_arquivos')
+        .select('storage_bucket, storage_path, filename_original')
+        .eq('id', arquivoId)
+        .single();
+      if (error || !arq) throw new Error('Arquivo da licitação não encontrado.');
+      const { data: blob, error: dlErr } = await admin.storage.from(arq.storage_bucket).download(arq.storage_path);
+      if (dlErr || !blob) throw new Error(`Falha ao baixar "${arq.filename_original}": ${dlErr?.message ?? 'sem dado'}`);
+      return await PDFDocument.load(new Uint8Array(await blob.arrayBuffer()), { ignoreEncryption: true });
+    })());
+  }
+  return await cachePdf.get(arquivoId)!;
+}
+
+async function recortarPaginas(admin: Admin, arquivoId: string, inicio: number, fim: number): Promise<string> {
+  const origem = await carregarPdf(admin, arquivoId);
+  const novo = await PDFDocument.create();
+  const indices = Array.from({ length: fim - inicio + 1 }, (_, i) => inicio - 1 + i);
+  const paginas = await novo.copyPages(origem, indices);
+  for (const p of paginas) novo.addPage(p);
+  return uint8ToBase64(await novo.save());
+}
+
+// -----------------------------------------------------------------------------
+// Parse tolerante
+// -----------------------------------------------------------------------------
+async function parseResposta(textOriginal: string): Promise<{ obj: Record<string, unknown>; reparado: boolean }> {
+  const limpo = stripCodeFences(textOriginal);
+  try {
+    return { obj: JSON.parse(limpo), reparado: false };
+  } catch { /* tenta reparar */ }
+  const { jsonrepair } = await import('https://esm.sh/jsonrepair@3.12.0');
+  return { obj: JSON.parse(jsonrepair(limpo)), reparado: true };
+}
+
+// -----------------------------------------------------------------------------
+// Um bloco
+// -----------------------------------------------------------------------------
+interface Bloco {
+  id: number;
+  arquivo_id: string;
+  arquivo_ordem: number;
+  pagina_inicio: number;
+  pagina_fim: number;
+  total_paginas: number;
+  tentativas: number;
+}
+
+async function processarBloco(ctx: Contexto, bloco: Bloco, nomesArquivos: Map<string, string>, totalArquivos: number) {
+  const { admin } = ctx;
+  const pdfB64 = await recortarPaginas(admin, bloco.arquivo_id, bloco.pagina_inicio, bloco.pagina_fim);
+  const instrucao = instrucaoBloco({
+    paginaInicio: bloco.pagina_inicio,
+    paginaFim: bloco.pagina_fim,
+    totalPaginas: bloco.total_paginas,
+    arquivo: nomesArquivos.get(bloco.arquivo_id) ?? 'PDF',
+    arquivoOrdem: bloco.arquivo_ordem,
+    totalArquivos,
+  });
+
+  let texto: string;
+  let cortado: boolean;
+  let uso: { entrada: number; saida: number; pensamento: number; custo: number; finish: string | null };
+  if (ctx.provider === 'anthropic') {
+    const r = await callClaude({
+      model: CLAUDE_MODEL,
+      apiKey: ctx.apiKey,
+      systemPrompt: SYSTEM_PROMPT,
+      userContent: [
+        { type: 'text', text: instrucao },
+        { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdfB64 } },
+      ],
+      maxTokens: CLAUDE_MAX_TOKENS,
+      admin,
+      callerUserId: ctx.usuarioId,
+      licitacaoId: ctx.licitacaoId,
+      traceId: ctx.traceId,
+    });
+    texto = r.text ?? '';
+    const stop = r.stopReason;
+    cortado = stop === 'max_tokens';
+    uso = { entrada: r.usage.input_tokens ?? 0, saida: r.usage.output_tokens ?? 0, pensamento: 0, custo: r.estimatedCostUsd, finish: stop };
+  } else {
+    const r = await callGemini({
+      model: GEMINI_MODEL,
+      apiKey: ctx.apiKey,
+      parts: [
+        { text: SYSTEM_PROMPT },
+        { text: instrucao },
+        { inlineData: { mimeType: 'application/pdf', data: pdfB64 } },
+      ],
+      responseJson: true,
+      temperature: 0.1,
+      maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
+      thinkingBudget: GEMINI_THINKING_BUDGET,
+      admin,
+      callerUserId: ctx.usuarioId,
+      licitacaoId: ctx.licitacaoId,
+      traceId: ctx.traceId,
+    });
+    texto = r.text ?? '';
+    cortado = r.finishReason === 'MAX_TOKENS';
+    uso = {
+      entrada: r.usage.promptTokenCount ?? 0,
+      saida: r.usage.candidatesTokenCount ?? 0,
+      pensamento: r.usage.thoughtsTokenCount ?? 0,
+      custo: r.estimatedCostUsd,
+      finish: r.finishReason ?? null,
+    };
+  }
+  const registroUso = {
+    finish_reason: uso.finish,
+    tokens_input: uso.entrada,
+    tokens_output: uso.saida,
+    tokens_thinking: uso.pensamento,
+    custo_usd: Math.round(uso.custo * 10000) / 10000,
+  };
+
+  // Cortado por limite de saída: divide o bloco em dois e refaz cada metade.
+  if (cortado && bloco.pagina_fim > bloco.pagina_inicio) {
+    const meio = Math.floor((bloco.pagina_inicio + bloco.pagina_fim) / 2);
+    const base = { extracao_id: ctx.extracaoId, arquivo_id: bloco.arquivo_id, arquivo_ordem: bloco.arquivo_ordem, total_paginas: bloco.total_paginas };
+    const { error } = await admin.from('extracao_blocos').insert([
+      { ...base, pagina_inicio: bloco.pagina_inicio, pagina_fim: meio },
+      { ...base, pagina_inicio: meio + 1, pagina_fim: bloco.pagina_fim },
+    ]);
+    if (error) throw new Error(`Falha ao dividir bloco: ${error.message}`);
+    await admin.from('extracao_blocos').update({
+      status: 'dividido', ...registroUso, concluido_em: new Date().toISOString(),
+      erro: 'Resposta cortada por limite de tokens; bloco dividido em dois.',
+    }).eq('id', bloco.id);
+    return;
+  }
+
+  const { obj, reparado } = await parseResposta(texto);
+  const itens = Array.isArray(obj.itens) ? obj.itens : [];
+  const composicoes = Array.isArray(obj.composicoes_proprias) ? obj.composicoes_proprias : [];
+  const parcial = cortado || reparado;
+  await admin.from('extracao_blocos').update({
+    status: cortado ? 'parcial' : 'ok',
+    cabecalho: (obj.cabecalho && typeof obj.cabecalho === 'object') ? obj.cabecalho : null,
+    itens,
+    composicoes,
+    ...registroUso,
+    erro: parcial
+      ? (cortado ? 'Página única cortada por limite de tokens: itens do fim da página podem faltar.' : 'JSON reparado automaticamente.')
+      : null,
+    concluido_em: new Date().toISOString(),
+  }).eq('id', bloco.id);
+}
+
+// -----------------------------------------------------------------------------
+// Laço de trabalho: reserva blocos até acabar ou até o prazo da invocação
+// -----------------------------------------------------------------------------
+async function executar(ctx: Contexto) {
+  const { admin, extracaoId } = ctx;
+  const { data: arquivos } = await admin
+    .from('licitacao_arquivos')
+    .select('id, filename_original')
+    .eq('licitacao_id', ctx.licitacaoId);
+  const nomes = new Map((arquivos ?? []).map((a) => [a.id as string, a.filename_original as string]));
+  const totalArquivos = nomes.size || 1;
+
+  const trabalhador = async () => {
+    while (Date.now() - ctx.inicio < PRAZO_NOVO_BLOCO_MS) {
+      const { data: b, error } = await admin.rpc('reservar_bloco_extracao', { p_extracao_id: extracaoId, p_travado_min: 7 });
+      if (error) throw new Error(`Falha ao reservar bloco: ${error.message}`);
+      const bloco = b as Bloco | null;
+      if (!bloco || bloco.id == null) return;
+      try {
+        await processarBloco(ctx, bloco, nomes, totalArquivos);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const st = (e as { status?: number }).status ?? 0;
+        const limite = st === 429 || st >= 500;
+        const esgotou = bloco.tentativas >= MAX_TENTATIVAS_BLOCO;
+        console.error(`[extracao-edital] bloco ${bloco.id} p${bloco.pagina_inicio}-${bloco.pagina_fim}: ${msg}`);
+        await admin.from('extracao_blocos').update({
+          status: esgotou ? 'falha' : 'pendente',
+          erro: msg.slice(0, 1000),
+        }).eq('id', bloco.id);
+        if (limite && !esgotou) await new Promise((r) => setTimeout(r, 20_000));
+      }
+      await atualizarProgresso(admin, extracaoId);
+    }
+  };
+  await Promise.all(Array.from({ length: TRABALHADORES }, trabalhador));
+
+  const { data: blocos } = await admin
+    .from('extracao_blocos')
+    .select('status')
+    .eq('extracao_id', extracaoId);
+  const pendentes = (blocos ?? []).filter((b) => b.status === 'pendente').length;
+  const processando = (blocos ?? []).filter((b) => b.status === 'processando').length;
+
+  if (pendentes > 0) {
+    await continuarEmNovaInvocacao(ctx);
+    return;
+  }
+  if (processando > 0) return; // outra invocação termina e consolida
+  await consolidar(ctx);
+}
+
+async function atualizarProgresso(admin: Admin, extracaoId: string) {
+  const { data } = await admin.from('extracao_blocos').select('status, pagina_inicio, pagina_fim').eq('extracao_id', extracaoId);
+  const ativos = (data ?? []).filter((b) => b.status !== 'dividido');
+  const conta = (s: string) => ativos.filter((b) => b.status === s).length;
+  await admin.from('extracoes_ocr').update({
+    heartbeat_em: new Date().toISOString(),
+    progresso: {
+      fase: 'extraindo_blocos',
+      blocos_total: ativos.length,
+      blocos_concluidos: conta('ok') + conta('parcial'),
+      blocos_com_falha: conta('falha'),
+      blocos_pendentes: conta('pendente') + conta('processando'),
+    },
+  }).eq('id', extracaoId);
+}
+
+async function continuarEmNovaInvocacao(ctx: Contexto) {
+  const resp = await fetch(`${SUPABASE_URL}/functions/v1/extracao-edital`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${SERVICE_KEY}`,
+      apikey: SERVICE_KEY,
+      'Content-Type': 'application/json',
+      'x-pavcon-trace': ctx.traceId,
+    },
+    body: JSON.stringify({ continuar_extracao_id: ctx.extracaoId }),
+  });
+  await resp.body?.cancel();
+  if (!resp.ok) {
+    throw new Error(`Não consegui encadear a próxima etapa da extração (HTTP ${resp.status}).`);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Consolidação e gravação
+// -----------------------------------------------------------------------------
+async function consolidar(ctx: Contexto) {
+  const { admin, extracaoId, licitacaoId } = ctx;
+  // Só uma invocação consolida.
+  const { data: criadoEm, error: lockErr } = await admin.rpc('iniciar_consolidacao_extracao', { p_extracao_id: extracaoId });
+  if (lockErr) throw new Error(`Falha ao iniciar consolidação: ${lockErr.message}`);
+  if (!criadoEm) return;
+
+  const { data: blocos, error } = await admin
+    .from('extracao_blocos')
+    .select('status, arquivo_ordem, pagina_inicio, pagina_fim, cabecalho, itens, composicoes, erro, tokens_input, tokens_output, tokens_thinking, custo_usd')
+    .eq('extracao_id', extracaoId);
+  if (error) throw new Error(`Falha ao ler blocos: ${error.message}`);
+
+  const falhos = (blocos ?? []).filter((b) => b.status === 'falha');
+  if (falhos.length > 0) {
+    const paginas = falhos.map((b) => `${b.pagina_inicio}-${b.pagina_fim}`).join(', ');
+    throw new Error(
+      `Não foi possível extrair as páginas ${paginas} depois de ${MAX_TENTATIVAS_BLOCO} tentativas ` +
+      `(${falhos[0].erro ?? 'sem detalhe'}). Nada foi gravado para não deixar o orçamento incompleto; tente de novo.`,
+    );
+  }
+
+  const validos = (blocos ?? []).filter((b) => b.status === 'ok' || b.status === 'parcial') as BlocoResultado[] & Array<{ status: string; erro: string | null }>;
+  const c = consolidarBlocos(validos);
+  const parciais = (blocos ?? []).filter((b) => b.status === 'parcial');
+  if (parciais.length > 0) {
+    c.validacao.incompleta = true;
+    c.validacao.motivos.push(
+      `Página(s) ${parciais.map((b) => b.pagina_inicio).join(', ')} com resposta cortada por limite de tokens — itens do fim dessas páginas podem faltar.`,
+    );
+  }
+
+  const somaUso = (k: 'tokens_input' | 'tokens_output' | 'tokens_thinking') =>
+    (blocos ?? []).reduce((s, b) => s + Number(b[k] ?? 0), 0);
+  const custo = (blocos ?? []).reduce((s, b) => s + Number(b.custo_usd ?? 0), 0);
+
+  const { error: gravErr } = await admin.rpc('gravar_itens_orcamento', {
+    p_licitacao_id: licitacaoId,
+    p_extracao_id: extracaoId,
+    p_itens: c.itens,
+  });
+  if (gravErr) throw new Error(`Falha ao gravar itens: ${gravErr.message}`);
+
+  // Totais e BDI do edital só preenchem campos vazios (nunca sobrescrevem o que
+  // o orçamentista já informou).
+  const { data: lic } = await admin.from('licitacoes')
+    .select('valor_total_edital, bdi_referencia_edital').eq('id', licitacaoId).single();
+  const patch: Record<string, unknown> = {};
+  const bdi = Number(c.cabecalho.bdi_percentual);
+  if (lic?.bdi_referencia_edital == null && Number.isFinite(bdi) && bdi > 0 && bdi <= 100) patch.bdi_referencia_edital = bdi;
+  if (lic?.valor_total_edital == null && c.validacao.total_edital_com_bdi) patch.valor_total_edital = c.validacao.total_edital_com_bdi;
+  if (Object.keys(patch).length > 0) await admin.from('licitacoes').update(patch).eq('id', licitacaoId);
+
+  // Mesmo formato que a tela de revisão já lê (ExtractedItem).
+  const json = {
+    cabecalho: c.cabecalho,
+    itens: c.itens.map((i) => ({
+      item_codigo: i.item_codigo,
+      nivel: i.item_nivel,
+      pai: i.item_pai_codigo,
+      tipo: i.tipo_linha,
+      codigo: i.codigo,
+      fonte: i.fonte,
+      descricao: i.descricao,
+      unidade: i.unidade,
+      quantidade: i.quantidade,
+      preco_unitario_sem_bdi: i.preco_unitario_sem_bdi,
+      preco_unitario_com_bdi: i.preco_unitario_com_bdi,
+      preco_total: i.preco_total,
+      ...(i.subitens.length > 0 ? { composicao_propria: { itens: i.subitens } } : {}),
+    })),
+  };
+  const avisos = [...c.validacao.motivos, ...c.avisos];
+  const { error: doneErr } = await admin.from('extracoes_ocr').update({
+    status: 'sucesso',
+    json_extraido: json,
+    tokens_input: somaUso('tokens_input'),
+    tokens_output: somaUso('tokens_output') + somaUso('tokens_thinking'),
+    custo_usd: Math.round(custo * 10000) / 10000,
+    duracao_ms: Date.now() - new Date(criadoEm as string).getTime(),
+    concluido_em: new Date().toISOString(),
+    validacao: c.validacao,
+    progresso: { fase: 'concluida', blocos_total: validos.length },
+    erro_detalhe: avisos.length > 0 ? `[conferência] ${avisos.join(' | ')}`.slice(0, 4000) : null,
+  }).eq('id', extracaoId);
+  if (doneErr) throw new Error(`Falha ao concluir extração: ${doneErr.message}`);
+
+  await admin.from('licitacoes').update({ status: 'extracao_concluida' }).eq('id', licitacaoId);
+  await admin.from('licitacoes').update({ status: 'aguardando_revisao_humana' }).eq('id', licitacaoId);
+  console.log(`[extracao-edital] OK extracao=${extracaoId} itens=${c.itens.length} incompleta=${c.validacao.incompleta}`);
+}
+
+async function falhar(admin: Admin, extracaoId: string, licitacaoId: string, err: unknown) {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[extracao-edital] FALHOU extracao=${extracaoId}: ${msg}`);
+  await admin.from('extracoes_ocr').update({
+    status: 'falha', erro_detalhe: msg.slice(0, 4000), concluido_em: new Date().toISOString(),
+  }).eq('id', extracaoId).eq('status', 'processando');
+  await admin.from('licitacoes').update({ status: 'erro' }).eq('id', licitacaoId).eq('status', 'extraindo');
+}
+
+// -----------------------------------------------------------------------------
+// Handler
+// -----------------------------------------------------------------------------
 Deno.serve(async (req: Request) => {
   const cors = handleCorsPreflight(req);
   if (cors) return cors;
-
-  if (req.method !== 'POST') {
-    return errorResponse(405, 'Método não permitido. Use POST.');
-  }
+  if (req.method !== 'POST') return errorResponse(405, 'Use POST.');
 
   let body: RequestBody;
-  try {
-    body = await req.json();
-  } catch {
-    return errorResponse(400, 'JSON inválido no body.');
+  try { body = await req.json(); } catch { return errorResponse(400, 'JSON inválido.'); }
+  const inicio = Date.now();
+  const traceId = req.headers.get('x-pavcon-trace') ?? crypto.randomUUID();
+
+  // ---- Continuação interna --------------------------------------------------
+  if (body.continuar_extracao_id) {
+    const bearer = (req.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
+    if (!iguaisTempoConstante(bearer, SERVICE_KEY)) return errorResponse(403, 'Proibido.');
+    const admin0 = getServiceRoleClient(null, traceId);
+    const { data: ex } = await admin0.from('extracoes_ocr')
+      .select('id, licitacao_id, llm_provider, status, created_at')
+      .eq('id', body.continuar_extracao_id).maybeSingle();
+    if (!ex || ex.status !== 'processando') return jsonResponse({ ok: true, ignorado: true }, 202);
+    const { data: lic } = await admin0.from('licitacoes').select('criado_por').eq('id', ex.licitacao_id).single();
+    const usuarioId = (lic?.criado_por as string) ?? '';
+    const admin = getServiceRoleClient(usuarioId || null, traceId);
+    const provider = ex.llm_provider === 'anthropic' ? 'anthropic' : 'gemini';
+    emSegundoPlano((async () => {
+      try {
+        const apiKey = await lerChave(admin, provider, usuarioId);
+        await executar({ admin, extracaoId: ex.id, licitacaoId: ex.licitacao_id, usuarioId, provider, apiKey, traceId, inicio });
+      } catch (e) {
+        await falhar(admin, ex.id, ex.licitacao_id, e);
+      }
+    })());
+    return jsonResponse({ ok: true, extracao_id: ex.id }, 202);
   }
 
-  const traceId = body.trace_id ?? crypto.randomUUID();
-  const admin = getServiceRoleClient();
-  let licitacaoId: string | null = body.licitacao_id?.trim() ?? null;
-  let extracaoId: string | null = null;
-  // Provider escolhido pelo usuário: 'gemini' (default) ou 'anthropic'.
-  const providerEscolhido: 'gemini' | 'anthropic' =
-    body.provider === 'anthropic' ? 'anthropic' : 'gemini';
-
+  // ---- Início pelo usuário --------------------------------------------------
+  let admin = getServiceRoleClient(null, traceId);
   try {
-    const user = await requireAuthenticatedUser(req);
+    const usuario = await requireActiveUser(req, ['admin', 'orcamentista']);
+    admin = getServiceRoleClient(usuario.id, traceId);
+    const provider: 'gemini' | 'anthropic' = body.provider === 'anthropic' ? 'anthropic' : 'gemini';
 
-    // ---- 1) Carrega arquivos da licitação ----------------------------------
-    // Aceita 2 modos:
-    //   - body.licitacao_id → pega TODOS os PDFs da licitação
-    //   - body.arquivo_id   → modo legado, 1 arquivo só
+    let licitacaoId = body.licitacao_id?.trim() ?? null;
     if (!licitacaoId && body.arquivo_id) {
-      const { data: arquivoLeg, error: arqLegErr } = await admin
-        .from('licitacao_arquivos')
-        .select('licitacao_id')
-        .eq('id', body.arquivo_id.trim())
-        .maybeSingle();
-      if (arqLegErr || !arquivoLeg) {
-        return errorResponse(404, 'arquivo_id não encontrado.', arqLegErr?.message);
-      }
-      licitacaoId = arquivoLeg.licitacao_id;
+      const { data } = await admin.from('licitacao_arquivos').select('licitacao_id').eq('id', body.arquivo_id.trim()).maybeSingle();
+      licitacaoId = data?.licitacao_id ?? null;
     }
-    if (!licitacaoId) {
-      return errorResponse(400, 'licitacao_id (ou arquivo_id) é obrigatório.');
+    if (!licitacaoId) return errorResponse(400, 'licitacao_id é obrigatório.');
+
+    const { data: licitacao } = await admin.from('licitacoes')
+      .select('id, status, criado_por').eq('id', licitacaoId).maybeSingle();
+    if (!licitacao) return errorResponse(404, 'Licitação não encontrada.');
+    assertPodeEditarLicitacao(usuario, licitacao);
+    if (!VALID_START_STATUSES.has(licitacao.status)) {
+      return errorResponse(409, `Licitação está em "${licitacao.status}"; a extração só começa em rascunho, aguardando extração ou erro.`);
     }
 
-    const { data: arquivos, error: arquivosErr } = await admin
-      .from('licitacao_arquivos')
-      .select(
-        'id, licitacao_id, storage_bucket, storage_path, mime_type, filename_original, size_bytes, tipo',
-      )
+    const { data: arquivos } = await admin.from('licitacao_arquivos')
+      .select('id, mime_type, filename_original, tipo')
       .eq('licitacao_id', licitacaoId)
       .order('created_at', { ascending: true });
-    if (arquivosErr) {
-      return errorResponse(500, 'Falha ao ler licitacao_arquivos.', arquivosErr.message);
-    }
-    if (!arquivos || arquivos.length === 0) {
-      return errorResponse(404, 'Nenhum arquivo encontrado pra esta licitação.');
-    }
+    if (!arquivos || arquivos.length === 0) return errorResponse(404, 'Nenhum arquivo nesta licitação.');
     const naoPdf = arquivos.find((a) => a.mime_type !== 'application/pdf');
-    if (naoPdf) {
-      return errorResponse(
-        415,
-        `Arquivo "${naoPdf.filename_original}" tem MIME ${naoPdf.mime_type}, só PDF é aceito.`,
-      );
+    if (naoPdf) return errorResponse(415, `"${naoPdf.filename_original}" não é PDF.`);
+
+    // Chave antes de mexer em qualquer estado (falha cedo e sem efeito colateral).
+    const apiKey = await lerChave(admin, provider, usuario.id);
+
+    // Contagem de páginas (também valida que o PDF abre).
+    const ordenados = [...arquivos].sort((a, b) =>
+      (a.tipo === 'planilha_orcamentaria' ? 0 : 1) - (b.tipo === 'planilha_orcamentaria' ? 0 : 1));
+    const paginasPorArquivo: Array<{ id: string; ordem: number; paginas: number }> = [];
+    for (let i = 0; i < ordenados.length; i++) {
+      const doc = await carregarPdf(admin, ordenados[i].id);
+      paginasPorArquivo.push({ id: ordenados[i].id, ordem: i + 1, paginas: doc.getPageCount() });
     }
 
-    const { data: licitacao, error: licitErr } = await admin
-      .from('licitacoes')
-      .select('id, status')
-      .eq('id', licitacaoId)
-      .maybeSingle();
-    if (licitErr || !licitacao) {
-      return errorResponse(500, 'Falha ao carregar licitação.', licitErr?.message);
+    if (licitacao.status === 'rascunho' || licitacao.status === 'erro') {
+      const { error } = await admin.from('licitacoes').update({ status: 'aguardando_extracao' }).eq('id', licitacaoId);
+      if (error) return errorResponse(409, `Não foi possível iniciar a extração: ${error.message}`);
     }
-    if (!VALID_START_STATUSES.has(licitacao.status)) {
-      return errorResponse(
-        409,
-        `Licitação está em "${licitacao.status}", esperado um de: ${[...VALID_START_STATUSES].join(', ')}.`,
-      );
-    }
+    const { error: stErr } = await admin.from('licitacoes').update({ status: 'extraindo' }).eq('id', licitacaoId);
+    if (stErr) return errorResponse(409, `Não foi possível iniciar a extração: ${stErr.message}`);
 
-    // ---- 2) Resolve credencial Gemini --------------------------------------
-    const { data: gCreds, error: gCredsErr } = await admin
-      .from('api_credentials')
-      .select('id, vault_secret_id, ativo, escopo, owner_id')
-      .eq('provider', 'gemini')
-      .eq('ativo', true)
-      .order('escopo', { ascending: true });
-    if (gCredsErr) {
-      return errorResponse(500, 'Falha ao listar credenciais Gemini.', gCredsErr.message);
-    }
-    const gCred = gCreds?.find((c) =>
-      c.escopo === 'organizacional' || c.owner_id === user.id
-    );
-    if (!gCred) {
-      return errorResponse(
-        422,
-        'Nenhuma credencial Gemini ativa cadastrada (provider="gemini").',
-      );
-    }
-    const { data: apiKey, error: vaultErr } = await admin.rpc(
-      'read_vault_secret',
-      { p_secret_id: gCred.vault_secret_id },
-    );
-    if (vaultErr || typeof apiKey !== 'string' || !apiKey) {
-      return errorResponse(500, 'Vault não retornou a API key do Gemini.', vaultErr?.message);
-    }
-
-    // ---- 2.5) Configuração Claude: proxy local OU API key Anthropic --------
-    // Quando provider='anthropic', prefere a env CLAUDIO_PROXY_URL+TOKEN
-    // (subscription Claude Max via Claude Code CLI rodando na máquina do
-    // orçamentista). Sem proxy, cai pra API key Anthropic (créditos próprios).
-    // Sem nenhum dos dois, retorna 422.
-    let anthropicApiKey: string | null = null;
-    let claudioProxyUrl: string | null = null;
-    let claudioProxyToken: string | null = null;
-    if (providerEscolhido === 'anthropic') {
-      claudioProxyUrl = Deno.env.get('CLAUDIO_PROXY_URL') ?? null;
-      claudioProxyToken = Deno.env.get('CLAUDIO_PROXY_TOKEN') ?? null;
-
-      // Resolve a API key SEMPRE que houver credencial, mesmo com proxy
-      // configurado. PADRÃO DETECTADO (set/2026): CLAUDIO_PROXY_URL aponta pra
-      // um Cloudflare Quick Tunnel, que é efêmero — quando a máquina do
-      // orçamentista muda, a URL vira DNS inexistente e toda extração com
-      // provider=anthropic morria com "dns error: failed to lookup address
-      // information". Sem a key resolvida aqui, não havia pra onde cair.
-      const { data: aCreds, error: aCredsErr } = await admin
-        .from('api_credentials')
-        .select('id, vault_secret_id, ativo, escopo, owner_id')
-        .eq('provider', 'anthropic')
-        .eq('ativo', true)
-        .order('escopo', { ascending: true });
-      if (aCredsErr) {
-        return errorResponse(500, 'Falha ao listar credenciais Anthropic.', aCredsErr.message);
-      }
-      const aCred = aCreds?.find((c) =>
-        c.escopo === 'organizacional' || c.owner_id === user.id
-      );
-      if (!claudioProxyUrl && !aCred) {
-        return errorResponse(
-          422,
-          'Sem CLAUDIO_PROXY_URL e sem credencial Anthropic ativa. Configure uma das duas.',
-        );
-      }
-      if (aCred) {
-        const { data: aKey, error: aVaultErr } = await admin.rpc('read_vault_secret', {
-          p_secret_id: aCred.vault_secret_id,
-        });
-        if (aVaultErr || typeof aKey !== 'string' || !aKey) {
-          return errorResponse(500, 'Vault não retornou a API key Anthropic.', aVaultErr?.message);
-        }
-        anthropicApiKey = aKey;
-      }
-    }
-
-    // ---- 3) Transição: rascunho → aguardando_extracao (se preciso) → extraindo
-    // A máquina de estados (validate_licitacao_status_transition) exige passar
-    // por aguardando_extracao antes de extraindo.
-    if (licitacao.status === 'rascunho') {
-      const { error: stPre } = await admin
-        .from('licitacoes')
-        .update({ status: 'aguardando_extracao' })
-        .eq('id', licitacaoId);
-      if (stPre) {
-        return errorResponse(500, 'Falha ao transicionar rascunho → aguardando_extracao.', stPre.message);
-      }
-    }
-    const { error: stT1 } = await admin
-      .from('licitacoes')
-      .update({ status: 'extraindo' })
-      .eq('id', licitacaoId);
-    if (stT1) {
-      return errorResponse(500, 'Falha ao transicionar para extraindo.', stT1.message);
-    }
-
-    // ---- 3.5) AUTO-CLEANUP: limpa composicoes_extraidas antigas -------------
-    // PADRÃO DETECTADO (jun/2026, SEFIR 02): quando o orçamentista reextrai
-    // uma licitação, as composicoes_extraidas antigas continuam com
-    // orcafascio_composition_id setado. O cadastro_edital vê esses IDs como
-    // "idempotente" e PULA as composições — orçamento final fica parcial
-    // ("Já cadastradas: 16, Itens criados: 15" → total errado).
-    //
-    // Fix: toda extração nova é tabula rasa. Apaga composicoes_extraidas +
-    // composicao_propria_itens da licitação. O agente "aprende" desse padrão
-    // sem precisar do orçamentista lembrar de resetar manualmente.
-    //
-    // Composicao_propria_itens cai por cascata (FK ON DELETE CASCADE).
-    const { error: cleanupErr } = await admin
-      .from('composicoes_extraidas')
-      .delete()
-      .eq('licitacao_id', licitacaoId);
-    if (cleanupErr) {
-      console.error(
-        `[extracao-edital] auto-cleanup falhou (não fatal): ${cleanupErr.message}`,
-      );
-      // Não aborta — cadastro pode acontecer com dados misturados, mas o
-      // user pode ver e corrigir manualmente.
-    }
-
-    // arquivo_id principal: o primeiro de tipo planilha_orcamentaria,
-    // ou o primeiro arquivo em geral
-    const arquivoPrincipal =
-      arquivos.find((a) => a.tipo === 'planilha_orcamentaria') ?? arquivos[0];
-
-    const { data: extr, error: extrErr } = await admin
-      .from('extracoes_ocr')
-      .insert({
-        licitacao_id: licitacaoId,
-        arquivo_id: arquivoPrincipal.id,
-        llm_provider: providerEscolhido,
-        llm_model: providerEscolhido === 'anthropic' ? CLAUDE_MODEL : GEMINI_MODEL,
-        prompt_versao: PROMPT_VERSION,
-        status: 'processando',
-      })
-      .select('id')
-      .single();
+    const { data: extr, error: extrErr } = await admin.from('extracoes_ocr').insert({
+      licitacao_id: licitacaoId,
+      arquivo_id: ordenados[0].id,
+      llm_provider: provider,
+      llm_model: provider === 'anthropic' ? CLAUDE_MODEL : GEMINI_MODEL,
+      prompt_versao: PROMPT_VERSION,
+      status: 'processando',
+      heartbeat_em: new Date().toISOString(),
+    }).select('id').single();
     if (extrErr || !extr) {
-      return errorResponse(500, 'Falha ao criar extracoes_ocr.', extrErr?.message);
-    }
-    extracaoId = extr.id;
-
-    // =========================================================================
-    // ASYNC BACKGROUND: tudo daqui pra baixo roda DEPOIS da gente retornar 202
-    // pro cliente. EdgeRuntime.waitUntil mantém a função viva por até ~400s
-    // (vs 150s do request timeout). Necessário pq gemini-3.1-pro-preview com
-    // thinking tokens leva ~150-300s pra extrair edital grande, e antes a
-    // chamada morria silenciosamente no meio.
-    //
-    // O cliente recebe 202 com o extracao_id e fica polling o status do
-    // registro extracoes_ocr até virar 'sucesso' ou 'falha'.
-    // =========================================================================
-    const runExtractionAsync = async () => {
-      try {
-    // ---- 4) Baixa TODOS PDFs + chama Gemini --------------------------------
-    const startedAt = Date.now();
-    // Declarado aqui (não só na seção 5) pq o branch do Gemini já produz
-    // warnings de continuação/truncamento antes de chegar no parse final.
-    const extracaoWarnings: string[] = [];
-
-    const tipoLabel: Record<string, string> = {
-      planilha_orcamentaria: 'Planilha orçamentária (principal)',
-      memorial_descritivo: 'Memorial descritivo / composições',
-      projeto_tecnico: 'Projeto técnico',
-      edital: 'Edital (texto)',
-      anexo: 'Anexo (BDI, leis sociais ou outro)',
-    };
-
-    // Texto introdutório quando há mais de um PDF (mesma copy nos 2 providers)
-    const introMultiArquivo = arquivos.length > 1
-      ? `\nESTE EDITAL FOI ENVIADO EM ${arquivos.length} ARQUIVOS. A ordem dos PDFs anexados abaixo é:\n` +
-        arquivos.map((a, i) =>
-          `  [${i + 1}] ${tipoLabel[a.tipo] ?? a.tipo} — ${a.filename_original}`
-        ).join('\n') +
-        '\nLeia todos antes de produzir o JSON. Use a planilha orçamentária como fonte primária dos itens, e o memorial/anexos pra preencher cabecalho (BDI, leis sociais, desoneração) e detalhes de composições próprias.\n'
-      : '';
-
-    // Baixa todos os PDFs em base64 uma única vez (compartilhado entre providers)
-    const pdfsBase64: Array<{ filename: string; b64: string }> = [];
-    for (const a of arquivos) {
-      const { data: blob, error: dlErr } = await admin
-        .storage
-        .from(a.storage_bucket)
-        .download(a.storage_path);
-      if (dlErr || !blob) {
-        throw new Error(`Falha ao baixar "${a.filename_original}" do Storage: ${dlErr?.message ?? 'sem dado'}`);
-      }
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      pdfsBase64.push({ filename: a.filename_original, b64: uint8ToBase64(buffer) });
+      await admin.from('licitacoes').update({ status: 'erro' }).eq('id', licitacaoId);
+      return errorResponse(500, 'Falha ao registrar a extração.', { trace_id: traceId });
     }
 
-    // Chama o provider escolhido. Ambos retornam { text } pra o pipeline
-    // de parse/validação ser identico abaixo. Usage normalizado pra
-    // {promptTokenCount, candidatesTokenCount} (formato Gemini histórico)
-    // pra não precisar mexer no UPDATE de extracoes_ocr abaixo.
-    //
-    // CADEIA DE FALLBACK (set/2026): cada etapa só roda se a anterior não
-    // produziu texto. Antes era if/else-if: quando o proxy Cláudio estava
-    // configurado mas morto (túnel Cloudflare efêmero), a extração falhava
-    // inteira mesmo havendo API key Anthropic e Gemini disponíveis — o
-    // orçamentista só via "Erro na extração" e reclicava sem sair do lugar.
-    let resultText: string | null = null;
-    let resultUsage = { promptTokenCount: 0, candidatesTokenCount: 0 };
-    let resultCustoUsd = 0;
-    // Provider/modelo REALMENTE usados (a linha de extracoes_ocr foi criada com
-    // o escolhido; se cair pro fallback, corrigimos no update final).
-    let providerUsado: 'gemini' | 'anthropic' = providerEscolhido;
-    let modeloUsado = providerEscolhido === 'anthropic' ? CLAUDE_MODEL : GEMINI_MODEL;
-    if (providerEscolhido === 'anthropic' && claudioProxyUrl) {
-      try {
-      // Caminho A: proxy local (Claude Code CLI com sub Max). Usa fluxo
-      // ASSÍNCRONO porque Cloudflare Quick Tunnel mata HTTP requests em 100s
-      // e Claude CLI extrai em 3-8 min. Proxy responde com job_id na hora,
-      // a gente faz polling pra esperar terminar.
-      const proxyBase = claudioProxyUrl.replace(/\/$/, '');
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (claudioProxyToken) headers['Authorization'] = `Bearer ${claudioProxyToken}`;
-
-      const startResp = await fetch(`${proxyBase}/extract`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          system: SYSTEM_PROMPT,
-          user_intro: introMultiArquivo,
-          pdfs: pdfsBase64.map((p) => ({ filename: p.filename, b64: p.b64 })),
-          trailing_instruction:
-            'Responda APENAS com o JSON do edital extraído, sem texto antes ou depois. Comece com `{` e termine com `}`.',
-        }),
-      });
-      const startJson = await startResp.json().catch(() => ({}));
-      if (!startResp.ok || !startJson.job_id) {
-        throw new Error(
-          `Cláudio proxy /extract POST falhou (${startResp.status}): ${startJson.error ?? 'sem job_id'}`,
-        );
-      }
-      const jobId = startJson.job_id;
-      console.log(`[extracao-edital] proxy job=${jobId} iniciado, polling…`);
-
-      // Polling: até 12 min (720s) total, com backoff curto
-      const MAX_POLL_MS = 720_000;
-      const POLL_INTERVAL_MS = 5000;
-      const pollStarted = Date.now();
-      let proxyText: string | null = null;
-      while (Date.now() - pollStarted < MAX_POLL_MS) {
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
-        const pollResp = await fetch(`${proxyBase}/extract/${jobId}`, { headers });
-        if (!pollResp.ok) {
-          // 404 = job expirou; outros 5xx = tunnel/proxy off
-          throw new Error(`Cláudio proxy poll falhou (${pollResp.status})`);
-        }
-        const pollJson = await pollResp.json();
-        if (pollJson.status === 'done') {
-          proxyText = pollJson.text ?? '';
-          console.log(`[extracao-edital] proxy job=${jobId} done em ${pollJson.duration_ms}ms`);
-          break;
-        }
-        if (pollJson.status === 'error') {
-          throw new Error(`Cláudio CLI falhou: ${pollJson.error}`);
-        }
-        // status: 'queued' ou 'running' → continua polling
-      }
-      if (proxyText === null) {
-        throw new Error(`Cláudio proxy: timeout aguardando job (>${MAX_POLL_MS / 1000}s).`);
-      }
-      resultText = proxyText;
-      resultUsage = { promptTokenCount: 0, candidatesTokenCount: 0 };
-      resultCustoUsd = 0;
-      } catch (proxyErr) {
-        // Túnel fora do ar (DNS/connect), job expirado ou timeout: não vale
-        // derrubar a extração se ainda há Claude API ou Gemini disponíveis.
-        const msg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr);
-        console.error(`[extracao-edital] proxy Cláudio indisponível, caindo pro fallback: ${msg}`);
-        extracaoWarnings.push(
-          `Proxy Cláudio (CLAUDIO_PROXY_URL) indisponível: ${msg.slice(0, 200)}. ` +
-          `A extração seguiu pelo fallback — se o túnel da sua máquina não estiver mais no ar, ` +
-          `limpe a variável CLAUDIO_PROXY_URL nos secrets da Edge Function.`,
-        );
-      }
-    }
-    if (resultText === null && providerEscolhido === 'anthropic' && anthropicApiKey) {
-      // Caminho B: Anthropic API direta (consome créditos console.anthropic.com)
-      // Falha aqui NAO derruba a extracao: cai pro Gemini, igual ao proxy.
-      // Antes, um modelo aposentado (404) matava a extracao inteira mesmo
-      // com o Gemini disponivel logo abaixo.
-      try {
-      const claudeUserContent: ClaudeContent[] = [];
-      if (introMultiArquivo) claudeUserContent.push({ type: 'text', text: introMultiArquivo });
-      for (const pdf of pdfsBase64) {
-        claudeUserContent.push({
-          type: 'document',
-          source: { type: 'base64', media_type: 'application/pdf', data: pdf.b64 },
+    const blocos = paginasPorArquivo.flatMap((a) => {
+      const out = [];
+      for (let p = 1; p <= a.paginas; p += PAGINAS_POR_BLOCO) {
+        out.push({
+          extracao_id: extr.id, arquivo_id: a.id, arquivo_ordem: a.ordem,
+          pagina_inicio: p, pagina_fim: Math.min(a.paginas, p + PAGINAS_POR_BLOCO - 1), total_paginas: a.paginas,
         });
       }
-      claudeUserContent.push({
-        type: 'text',
-        text: 'Responda APENAS com o JSON do edital extraído, sem texto antes ou depois. Comece com `{` e termine com `}`.',
-      });
-      const r = await callClaude({
-        model: CLAUDE_MODEL,
-        apiKey: anthropicApiKey!,
-        systemPrompt: SYSTEM_PROMPT,
-        userContent: claudeUserContent,
-        maxTokens: 16000,
-        thinking: { type: 'between_tools' },
-        effort: 'high',
-        fallbacks: 'default',
-        admin,
-        callerUserId: user.id,
-        licitacaoId,
-        traceId,
-      });
-      if (r.stopReason === 'max_tokens') {
-        // Mesmo padrao que ja pegamos no Gemini: resposta cortada no meio e
-        // a recuperacao "truncate-to-last-valid" salva so o comeco da
-        // planilha. Nao e sucesso; o orcamentista precisa saber.
-        extracaoWarnings.push(
-          `A resposta do Claude foi cortada no limite de ${16000} tokens: a planilha ` +
-          `pode estar INCOMPLETA. Confira o ultimo item extraido contra o PDF, ou ` +
-          `refaca a extracao com o Gemini, que continua de onde parou.`,
-        );
-      }
-      resultText = r.text;
-      resultUsage = {
-        promptTokenCount: r.usage.input_tokens ?? 0,
-        candidatesTokenCount: r.usage.output_tokens ?? 0,
-      };
-      resultCustoUsd = r.estimatedCostUsd;
-      providerUsado = 'anthropic';
-      modeloUsado = CLAUDE_MODEL;
-      } catch (claudeErr) {
-        const msg = claudeErr instanceof Error ? claudeErr.message : String(claudeErr);
-        const det = claudeErr instanceof ClaudeError && claudeErr.details
-          ? ` ${JSON.stringify(claudeErr.details).slice(0, 200)}`
-          : '';
-        console.error(`[extracao-edital] Claude API falhou, caindo pro Gemini: ${msg}${det}`);
-        extracaoWarnings.push(
-          `Claude API (${CLAUDE_MODEL}) falhou: ${msg}${det}. ` +
-          `A extração seguiu pelo Gemini.`,
-        );
-        resultText = null;
-      }
-    }
-    if (resultText === null) {
-      // Último recurso (e caminho normal quando provider='gemini').
-      if (providerEscolhido === 'anthropic') {
-        extracaoWarnings.push(
-          'Nenhum caminho Claude disponível (proxy fora do ar e sem API key utilizável) — ' +
-          'a extração foi feita com Gemini 2.5 Pro.',
-        );
-      }
-      providerUsado = 'gemini';
-      modeloUsado = GEMINI_MODEL;
-      // Gemini: parts levam system prompt + intro + PDFs como inlineData.
-      const initialParts: GeminiPart[] = [{ text: SYSTEM_PROMPT }];
-      if (introMultiArquivo) initialParts.push({ text: introMultiArquivo });
-      for (const pdf of pdfsBase64) {
-        initialParts.push({ inlineData: { mimeType: 'application/pdf', data: pdf.b64 } });
-      }
-
-      function buildContinuationParts(ultimoItem: ExtractedItem | undefined): GeminiPart[] {
-        return [{
-          text:
-            `Sua resposta anterior foi cortada por limite de tokens (finishReason=MAX_TOKENS) ` +
-            `antes de terminar a planilha orçamentária. O último item que você conseguiu extrair ` +
-            `foi "${ultimoItem?.item_codigo ?? '(desconhecido)'}" — "${ultimoItem?.descricao ?? ''}". ` +
-            `CONTINUE a extração a partir do PRÓXIMO item da planilha, na mesma ordem em que aparece ` +
-            `no PDF. NÃO repita "${ultimoItem?.item_codigo ?? ''}" nem nenhum item anterior. Responda ` +
-            `APENAS com um JSON no formato {"itens": [...]} contendo SOMENTE os itens restantes, no ` +
-            `mesmo schema de item já definido (sem a chave "cabecalho"). Comece com \`{\` e termine com \`}\`.`,
-        }];
-      }
-
-      let cabecalhoAcumulado: Record<string, unknown> | null = null;
-      const itensAcumulados: ExtractedItem[] = [];
-      const usageAcumulado = { promptTokenCount: 0, candidatesTokenCount: 0 };
-      let custoAcumulado = 0;
-      let conversationSoFar: GeminiTurn[] = [];
-      let rodada = 0;
-      let finishReason: string | undefined;
-
-      while (true) {
-        rodada++;
-        const requestParts = rodada === 1
-          ? initialParts
-          : buildContinuationParts(itensAcumulados[itensAcumulados.length - 1]);
-
-        const r = await callGemini({
-          model: GEMINI_MODEL,
-          apiKey,
-          parts: requestParts,
-          priorTurns: conversationSoFar,
-          responseJson: true,
-          temperature: 0.1,
-          maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
-          admin,
-          callerUserId: user.id,
-          licitacaoId,
-          traceId,
-        });
-        usageAcumulado.promptTokenCount += r.usage.promptTokenCount ?? 0;
-        usageAcumulado.candidatesTokenCount += r.usage.candidatesTokenCount ?? 0;
-        custoAcumulado += r.estimatedCostUsd;
-        finishReason = r.finishReason;
-
-        const textoResposta = r.text ?? '';
-        const { obj, warnings } = await tentarParse(textoResposta);
-        extracaoWarnings.push(...warnings);
-        const chunk = obj as { cabecalho?: unknown; itens?: unknown };
-        if (rodada === 1) {
-          if (!chunk.cabecalho || typeof chunk.cabecalho !== 'object') {
-            throw new Error('Faltou "cabecalho" no JSON.');
-          }
-          cabecalhoAcumulado = chunk.cabecalho as Record<string, unknown>;
-        }
-        if (!Array.isArray(chunk.itens)) {
-          throw new Error(`Faltou "itens" (array) no JSON (rodada ${rodada}).`);
-        }
-        itensAcumulados.push(...(chunk.itens as ExtractedItem[]));
-
-        conversationSoFar = [
-          ...conversationSoFar,
-          { role: 'user', parts: requestParts },
-          { role: 'model', parts: [{ text: textoResposta }] },
-        ];
-
-        const tempoDecorrido = Date.now() - startedAt;
-        const podeContinuar =
-          finishReason === 'MAX_TOKENS' &&
-          rodada < MAX_CONTINUACOES &&
-          tempoDecorrido < TEMPO_LIMITE_CONTINUACAO_MS;
-        if (!podeContinuar) {
-          if (finishReason === 'MAX_TOKENS') {
-            extracaoWarnings.push(
-              `Extração ainda cortada por limite de tokens após ${rodada} chamada(s) ao Gemini ` +
-              `(${itensAcumulados.length} itens obtidos até aqui). Planilha muito grande pro pipeline ` +
-              `atual — confira se faltam itens no fim da lista e reextraia se precisar.`,
-            );
-          }
-          break;
-        }
-      }
-
-      resultText = JSON.stringify({ cabecalho: cabecalhoAcumulado, itens: itensAcumulados });
-      resultUsage = usageAcumulado;
-      resultCustoUsd = custoAcumulado;
-    }
-    // Resto do código espera result.text/usage/estimatedCostUsd —
-    // mantém compatibilidade com o UPDATE de extracoes_ocr abaixo.
-    const result = {
-      text: resultText,
-      usage: resultUsage,
-      estimatedCostUsd: resultCustoUsd,
-    };
-    const duracaoMs = Date.now() - startedAt;
-
-    // ---- 5) Parse + validação --------------------------------------------------
-    function stripCodeFences(s: string): string {
-      const m = s.match(/```(?:json)?\s*([\s\S]*?)```/);
-      if (m) return m[1].trim();
-      return s.trim();
-    }
-
-    // Recuperação resiliente do JSON do Gemini:
-    // 1) JSON.parse direto
-    // 2) jsonrepair (corrige aspas faltando, vírgulas finais, etc — comum em LLM)
-    // 3) Truncar ao último item válido em `itens: [...]` (fallback de emergência
-    //    — preserva o que deu pra extrair mesmo com syntax error no meio)
-    //
-    // Observação: o passo (3) é destrutivo (perde os items após o erro), mas
-    // 99% melhor que descartar tudo e exigir re-extração manual. Item que
-    // ficou trunco vira warning na metadata.extracao_warnings.
-    async function tentarParse(textOriginal: string): Promise<{
-      obj: unknown;
-      warnings: string[];
-    }> {
-      const cleaned = stripCodeFences(textOriginal);
-      const warnings: string[] = [];
-
-      // (1) Direto
-      try {
-        return { obj: JSON.parse(cleaned), warnings };
-      } catch (e1) {
-        warnings.push(
-          `JSON do Gemini não parseou direto (${e1 instanceof Error ? e1.message.slice(0, 120) : 'erro'}). Tentando jsonrepair…`,
-        );
-      }
-
-      // (2) jsonrepair
-      try {
-        const { jsonrepair } = await import('https://esm.sh/jsonrepair@3.12.0');
-        const repaired = jsonrepair(cleaned);
-        const obj = JSON.parse(repaired);
-        warnings.push('JSON recuperado via jsonrepair (havia vírgulas/aspas inconsistentes).');
-        return { obj, warnings };
-      } catch (e2) {
-        warnings.push(
-          `jsonrepair também falhou (${e2 instanceof Error ? e2.message.slice(0, 120) : 'erro'}). Tentando truncar ao último item válido…`,
-        );
-      }
-
-      // (3) Truncar manualmente ao último item válido
-      // Estratégia: localizar `"itens": [` e iterar fechando `]}` em cada
-      // posição de `}, {` até achar prefixo que valida.
-      const itensIdx = cleaned.indexOf('"itens"');
-      if (itensIdx === -1) {
-        throw new Error('JSON do Gemini sem "itens" — não dá pra recuperar nada.');
-      }
-      const arrStart = cleaned.indexOf('[', itensIdx);
-      if (arrStart === -1) {
-        throw new Error('JSON do Gemini sem array de itens — não dá pra recuperar.');
-      }
-      // Procura todos os candidatos `}, {` no array — cada um marca o fim de
-      // um item. Tenta do mais recente pro mais antigo até parsear OK.
-      const boundaries: number[] = [];
-      let pos = arrStart;
-      while (true) {
-        const next = cleaned.indexOf('},', pos + 1);
-        if (next === -1) break;
-        boundaries.push(next + 1); // posição depois do `}` (antes da vírgula)
-        pos = next;
-      }
-      // Tenta truncar e fechar como `]}`. Do último candidato pro primeiro.
-      for (let i = boundaries.length - 1; i >= 0; i--) {
-        const truncado = cleaned.slice(0, boundaries[i]) + ']}';
-        try {
-          const obj = JSON.parse(truncado);
-          warnings.push(
-            `JSON truncado ao último item válido (${boundaries.length - i} item(ns) perdidos a partir da posição ~${boundaries[i]}). Re-extraia o JSON se precisar do detalhamento completo dos últimos items.`,
-          );
-          return { obj, warnings };
-        } catch {
-          // tenta o anterior
-        }
-      }
-
-      throw new Error(
-        `JSON do Gemini totalmente irrecuperável após 3 tentativas. ` +
-        `Início: ${cleaned.slice(0, 200)}`,
-      );
-    }
-
-    let parsed: ExtractedJson;
-    try {
-      const { obj, warnings } = await tentarParse(result.text!);
-      extracaoWarnings.push(...warnings);
-      parsed = validateExtractedJson(obj);
-    } catch (parseErr) {
-      const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-      throw new Error(`JSON do Gemini inválido: ${msg}. Início: ${result.text?.slice(0, 200)}`);
-    }
-
-    // ---- 5.6) Sanitiza campos obrigatórios ----------------------------------
-    // validateExtractedJson só checa o formato geral (cabecalho + itens[]),
-    // não os campos de cada item. Colunas NOT NULL/CHECK do schema
-    // (item_codigo, item_nivel, tipo_linha, descricao) não eram validadas em
-    // runtime — quando o Gemini deixava um desses campos null/vazio (célula
-    // mesclada ou mal-lida na planilha), o INSERT em lote falhava com
-    // "null value in column ... violates not-null constraint" e derrubava a
-    // extração inteira por causa de 1 item malformado. Fix: preenche com
-    // placeholder + avisa, em vez de abortar tudo.
-    let itensCorrigidos = 0;
-    parsed.itens.forEach((item, idx) => {
-      let corrigido = false;
-      if (!item.item_codigo || !String(item.item_codigo).trim()) {
-        item.item_codigo = `SEM_CODIGO_${idx + 1}`;
-        corrigido = true;
-      }
-      if (typeof item.nivel !== 'number' || !Number.isFinite(item.nivel)) {
-        item.nivel = 1;
-        corrigido = true;
-      }
-      if (item.tipo !== 'grupo' && item.tipo !== 'servico') {
-        item.tipo = 'servico';
-        corrigido = true;
-      }
-      if (!item.descricao || !item.descricao.trim()) {
-        item.descricao = `(descrição não extraída — item ${item.item_codigo})`;
-        corrigido = true;
-      }
-      if (corrigido) itensCorrigidos++;
+      return out;
     });
-    if (itensCorrigidos > 0) {
-      extracaoWarnings.push(
-        `${itensCorrigidos} item(ns) com campo obrigatório ausente/inválido no JSON extraído — ` +
-        `preenchidos com placeholder. Revise manualmente antes de cadastrar no Orçafascio.`,
-      );
+    const { error: blErr } = await admin.from('extracao_blocos').insert(blocos);
+    if (blErr) {
+      await falhar(admin, extr.id, licitacaoId, new Error(`Falha ao criar blocos: ${blErr.message}`));
+      return errorResponse(500, 'Falha ao preparar a extração.', { trace_id: traceId });
     }
+    await atualizarProgresso(admin, extr.id);
 
-    // ---- 6) Persistir composições -------------------------------------------
-    // PADRÃO DETECTADO (jul/2026): planilhas com múltiplos blocos/etapas às
-    // vezes reiniciam ou repetem a numeração (ex: "1.1" aparece em ETAPA 1 e
-    // ETAPA 2 do mesmo edital), e o Gemini ocasionalmente repete um
-    // item_codigo por erro de leitura de tabela complexa. Como
-    // composicoes_extraidas tem UNIQUE(licitacao_id, item_codigo), qualquer
-    // duplicata dentro do próprio lote derrubava o INSERT inteiro (todos os
-    // itens, não só o duplicado) e a extração inteira falhava.
-    // Fix: desambigua duplicatas dentro do lote adicionando um sufixo
-    // "#N" e guarda o código original em metadata pra auditoria/revisão.
-    const codigoSeen = new Map<string, number>();
-    const codigosDuplicados = new Set<string>();
-    for (const item of parsed.itens) {
-      const n = (codigoSeen.get(item.item_codigo) ?? 0) + 1;
-      codigoSeen.set(item.item_codigo, n);
-      if (n > 1) codigosDuplicados.add(item.item_codigo);
-    }
-    if (codigosDuplicados.size > 0) {
-      extracaoWarnings.push(
-        `item_codigo duplicado no lote extraído: ${[...codigosDuplicados].join(', ')}. ` +
-        `Duplicatas foram desambiguadas com sufixo "#N" (código original em metadata.item_codigo_original) — revise manualmente.`,
-      );
-    }
-    const codigoOcorrencia = new Map<string, number>();
-    const composicoesRows = parsed.itens.map((item, idx) => {
-      const ocorrencia = (codigoOcorrencia.get(item.item_codigo) ?? 0) + 1;
-      codigoOcorrencia.set(item.item_codigo, ocorrencia);
-      const itemCodigoFinal =
-        ocorrencia > 1 ? `${item.item_codigo}#${ocorrencia}` : item.item_codigo;
-      return {
-        licitacao_id: licitacaoId!,
-        extracao_id: extracaoId!,
-        item_codigo: itemCodigoFinal,
-        item_nivel: item.nivel,
-        item_pai_codigo: item.pai,
-        tipo_linha: item.tipo,
-        codigo: item.codigo,
-        fonte: item.fonte,
-        descricao: item.descricao,
-        unidade: item.unidade,
-        quantidade: item.quantidade,
-        preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
-        preco_unitario_com_bdi: item.preco_unitario_com_bdi,
-        preco_total: item.preco_total,
-        ordem: idx,
-        metadata: ocorrencia > 1 ? { item_codigo_original: item.item_codigo } : {},
-      };
-    });
+    const ctx: Contexto = { admin, extracaoId: extr.id, licitacaoId, usuarioId: usuario.id, provider, apiKey, traceId, inicio };
+    emSegundoPlano(executar(ctx).catch((e) => falhar(admin, extr.id, licitacaoId!, e)));
 
-    if (composicoesRows.length > 0) {
-      // upsert (não insert puro) como cinto-e-suspensório: se o auto-cleanup
-      // do passo 3.5 falhar silenciosamente (é "não fatal" por design),
-      // sobrescreve a linha antiga em vez de colidir com a mesma unique
-      // constraint (licitacao_id, item_codigo).
-      const { error: cErr } = await admin
-        .from('composicoes_extraidas')
-        .upsert(composicoesRows, { onConflict: 'licitacao_id,item_codigo' });
-      if (cErr) {
-        throw new Error(`Falha ao gravar composicoes_extraidas: ${cErr.message}`);
-      }
-    }
-
-    // Pega de volta os ids pra montar composicao_propria_itens (mantém ordem).
-    // Pareado por índice (ordem 0..n-1), não por item_codigo — códigos podem
-    // ter sido desambiguados acima e deixar de ser únicos por si só.
-    const { data: composicoesPersistidas, error: cpErr } = await admin
-      .from('composicoes_extraidas')
-      .select('id')
-      .eq('licitacao_id', licitacaoId!)
-      .eq('extracao_id', extracaoId!)
-      .order('ordem');
-    if (cpErr) {
-      throw new Error(`Falha ao reler composicoes_extraidas: ${cpErr.message}`);
-    }
-
-    const subItens: Array<Record<string, unknown>> = [];
-    for (let i = 0; i < parsed.itens.length; i++) {
-      const item = parsed.itens[i];
-      if (item.fonte !== 'PROPRIA' || !item.composicao_propria?.itens) continue;
-      const compId = composicoesPersistidas?.[i]?.id;
-      if (!compId) continue;
-      item.composicao_propria.itens.forEach((sub, idx) => {
-        subItens.push({
-          composicao_extraida_id: compId,
-          classe: sub.classe,
-          codigo: sub.codigo,
-          fonte: sub.fonte,
-          descricao: sub.descricao,
-          unidade: sub.unidade,
-          coeficiente: sub.coeficiente,
-          preco_unitario: sub.preco_unitario,
-          preco_total: sub.preco_unitario != null
-            ? sub.coeficiente * sub.preco_unitario
-            : null,
-          ordem: idx,
-        });
-      });
-    }
-    if (subItens.length > 0) {
-      const { error: subErr } = await admin
-        .from('composicao_propria_itens')
-        .insert(subItens);
-      if (subErr) {
-        throw new Error(`Falha ao gravar composicao_propria_itens: ${subErr.message}`);
-      }
-    }
-
-    // ---- 7) Concluir extração + transição licitação ------------------------
-    const { error: doneErr } = await admin
-      .from('extracoes_ocr')
-      .update({
-        status: 'sucesso',
-        json_extraido: { cabecalho: parsed.cabecalho, itens: parsed.itens },
-        // Pode divergir do escolhido quando a cadeia de fallback entrou em ação.
-        llm_provider: providerUsado,
-        llm_model: modeloUsado,
-        tokens_input: result.usage.promptTokenCount ?? null,
-        tokens_output: result.usage.candidatesTokenCount ?? null,
-        custo_usd: result.estimatedCostUsd,
-        duracao_ms: duracaoMs,
-        concluido_em: new Date().toISOString(),
-      })
-      .eq('id', extracaoId);
-    if (doneErr) {
-      throw new Error(`Falha ao concluir extracoes_ocr: ${doneErr.message}`);
-    }
-
-    // Transições em sequência (validate_licitacao_status_transition checa)
-    await admin.from('licitacoes').update({ status: 'extracao_concluida' }).eq('id', licitacaoId);
-    await admin.from('licitacoes').update({ status: 'aguardando_revisao_humana' }).eq('id', licitacaoId);
-
-    // Persiste warnings de recuperação no erro_detalhe (pra reanálise/auditoria)
-    if (extracaoWarnings.length > 0 && extracaoId) {
-      await admin.from('extracoes_ocr').update({
-        erro_detalhe: `[recuperação] ${extracaoWarnings.join(' | ')}`,
-      }).eq('id', extracaoId);
-    }
-
-        // Background completou com sucesso — só loga. Cliente vai descobrir
-        // via polling do status do extracoes_ocr.
-        console.log(`[extracao-edital][bg] OK extracao=${extracaoId} itens=${parsed.itens.length} duracao_ms=${duracaoMs}`);
-      } catch (err) {
-        // Background falhou — atualiza DB pro cliente ver via polling.
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[extracao-edital][bg] FALHOU extracao=${extracaoId}: ${msg}`);
-        if (extracaoId) {
-          await admin.from('extracoes_ocr').update({
-            status: 'falha',
-            erro_detalhe: msg,
-            concluido_em: new Date().toISOString(),
-          }).eq('id', extracaoId);
-        }
-        if (licitacaoId) {
-          await admin.from('licitacoes').update({ status: 'erro' }).eq('id', licitacaoId);
-        }
-      }
-    }; // fim runExtractionAsync
-
-    // Dispatch da extração em background. EdgeRuntime.waitUntil é global do
-    // Supabase Edge Runtime (Deno) — mantém a função viva sem bloquear o response.
-    // @ts-expect-error EdgeRuntime é provido pelo runtime Supabase
-    if (typeof EdgeRuntime !== 'undefined') {
-      // @ts-expect-error idem
-      EdgeRuntime.waitUntil(runExtractionAsync());
-    } else {
-      // Fallback dev local: roda sem await
-      runExtractionAsync();
-    }
-
-    // Retorna 202 IMEDIATAMENTE — cliente fica polling /licitacoes/[id]
-    // que recarrega via PollRefresher quando status muda.
     return jsonResponse({
-      extracao_id: extracaoId,
+      extracao_id: extr.id,
       licitacao_id: licitacaoId,
       status: 'iniciada',
-      message: 'Extração iniciada em background. A página vai recarregar quando terminar.',
+      blocos: blocos.length,
+      paginas: paginasPorArquivo.reduce((s, a) => s + a.paginas, 0),
+      message: `Extração iniciada em ${blocos.length} bloco(s) de até ${PAGINAS_POR_BLOCO} páginas. A página atualiza sozinha.`,
       trace_id: traceId,
     }, 202);
   } catch (err) {
-    // Failover do FAST PATH (antes do background começar).
-    // Marca extração como falha e licitação como erro.
-    const msg = err instanceof Error ? err.message : String(err);
-    const details = err instanceof GeminiError ? err.details : null;
-    if (extracaoId) {
-      await admin.from('extracoes_ocr').update({
-        status: 'falha',
-        erro_detalhe: msg,
-        concluido_em: new Date().toISOString(),
-      }).eq('id', extracaoId);
-    }
-    if (licitacaoId) {
-      await admin.from('licitacoes').update({ status: 'erro' }).eq('id', licitacaoId);
-    }
-    if (err instanceof HttpError) {
-      return errorResponse(err.status, err.message, err.details);
-    }
-    if (err instanceof GeminiError) {
-      return errorResponse(502, err.message, details);
-    }
-    console.error('[extracao-edital] erro:', err);
-    return errorResponse(500, msg, details);
+    if (err instanceof HttpError) return errorResponse(err.status, err.message, { trace_id: traceId });
+    console.error(`[extracao-edital] trace=${traceId}`, err);
+    return errorResponse(500, 'Erro interno ao iniciar a extração.', { trace_id: traceId });
   }
 });

@@ -101,14 +101,14 @@ function MappingRow({ mapping, highlight }: { mapping: Mapping; highlight?: bool
           <button
             onClick={handleSave}
             disabled={isPending}
-            className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            className="ds-btn ds-btn-p ds-btn-sm"
           >
             {isPending ? '…' : 'Salvar'}
           </button>
           <button
             onClick={handleDelete}
             disabled={isPending}
-            className="rounded border border-zinc-300 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            className="ds-btn ds-btn-s ds-btn-sm"
           >
             Apagar
           </button>

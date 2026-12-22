@@ -21,7 +21,7 @@ export function LoginForm({ next }: { next: string }) {
           Informe seu email — vamos enviar um link pra redefinir sua senha.
         </p>
         <label className="block">
-          <span className="text-sm font-medium text-zinc-700">Email</span>
+          <span className="text-[12px] font-bold text-zinc-800">Email</span>
           <input
             type="email"
             name="email"
@@ -36,7 +36,7 @@ export function LoginForm({ next }: { next: string }) {
         <button
           type="submit"
           disabled={isPending || !email}
-          className="w-full rounded-md bg-pavcon-navy px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-pavcon-navy-dark disabled:opacity-50"
+          className="ds-btn ds-btn-p w-full"
         >
           {isPending ? 'Enviando…' : 'Enviar link de redefinição'}
         </button>
@@ -61,7 +61,7 @@ export function LoginForm({ next }: { next: string }) {
       className="mt-6 space-y-4"
     >
       <label className="block">
-        <span className="text-sm font-medium text-zinc-700">Email</span>
+        <span className="text-[12px] font-bold text-zinc-800">Email</span>
         <input
           type="email"
           name="email"
@@ -75,7 +75,7 @@ export function LoginForm({ next }: { next: string }) {
         />
       </label>
       <label className="block">
-        <span className="text-sm font-medium text-zinc-700">Senha</span>
+        <span className="text-[12px] font-bold text-zinc-800">Senha</span>
         <input
           type="password"
           name="password"
@@ -90,7 +90,7 @@ export function LoginForm({ next }: { next: string }) {
       <button
         type="submit"
         disabled={isPending || !email || !password}
-        className="w-full rounded-md bg-pavcon-navy px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-pavcon-navy-dark disabled:opacity-50"
+        className="ds-btn ds-btn-p w-full"
       >
         {isPending ? 'Entrando…' : 'Entrar'}
       </button>

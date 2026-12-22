@@ -20,6 +20,8 @@ const TIER_THRESHOLD = 200_000;
 export interface GeminiUsage {
   promptTokenCount?: number;
   candidatesTokenCount?: number;
+  /** Tokens de "thinking" do 2.5 Pro/Flash: contam no maxOutputTokens e são cobrados como saída. */
+  thoughtsTokenCount?: number;
   totalTokenCount?: number;
 }
 
@@ -92,15 +94,15 @@ export async function uploadGeminiFile(opts: {
   const pollTimeout = opts.pollTimeoutMs ?? 60_000;
 
   // Upload "raw" protocol — body são os bytes do arquivo direto, sem multipart.
-  const uploadUrl = `${GEMINI_FILES_UPLOAD_BASE}?key=${apiKey}`;
-  const uploadResp = await fetch(uploadUrl, {
+  const uploadResp = await fetch(GEMINI_FILES_UPLOAD_BASE, {
     method: 'POST',
     headers: {
+      'x-goog-api-key': apiKey,
       'X-Goog-Upload-Protocol': 'raw',
       'X-Goog-Upload-File-Name': displayName ?? 'upload.bin',
       'Content-Type': mimeType,
     },
-    body: bytes,
+    body: new Blob([bytes as Uint8Array<ArrayBuffer>]),
   });
   const uploadText = await uploadResp.text();
   if (!uploadResp.ok) {
@@ -130,7 +132,7 @@ export async function uploadGeminiFile(opts: {
       throw new GeminiError(504, `Gemini Files: timeout aguardando ACTIVE (${pollTimeout}ms).`);
     }
     await new Promise((r) => setTimeout(r, pollInterval));
-    const statusResp = await fetch(`${GEMINI_FILES_BASE}/${fileId}?key=${apiKey}`);
+    const statusResp = await fetch(`${GEMINI_FILES_BASE}/${fileId}`, { headers: { 'x-goog-api-key': apiKey } });
     if (!statusResp.ok) {
       throw new GeminiError(statusResp.status, 'Gemini Files: falha ao consultar status.');
     }
@@ -155,9 +157,12 @@ export class GeminiError extends Error {
 
 export function estimateGeminiCost(usage: GeminiUsage): number {
   const inputTokens = usage.promptTokenCount ?? 0;
-  const outputTokens = usage.candidatesTokenCount ?? 0;
+  // Thinking é cobrado como saída (antes ficava de fora da estimativa).
+  const outputTokens = (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0);
+  // A faixa de preço (≤200k / >200k) é definida pelo tamanho do PROMPT,
+  // tanto para entrada quanto para saída.
   const inputPrice = inputTokens > TIER_THRESHOLD ? PRICE_INPUT_HIGH : PRICE_INPUT_LOW;
-  const outputPrice = outputTokens > TIER_THRESHOLD
+  const outputPrice = inputTokens > TIER_THRESHOLD
     ? PRICE_OUTPUT_HIGH
     : PRICE_OUTPUT_LOW;
   return inputTokens * inputPrice + outputTokens * outputPrice;
@@ -174,6 +179,9 @@ interface CallGeminiOpts {
   responseJson?: boolean;   // exige application/json (default: true)
   temperature?: number;     // default: 0.1 (extração estruturada)
   maxOutputTokens?: number; // default: 32768
+  /** Orçamento de "thinking" (2.5 Pro: 128–32768; Flash: 0 desliga). Sem
+   * isso o Pro pensa à vontade e o pensamento come o maxOutputTokens. */
+  thinkingBudget?: number;
   // Para audit log:
   admin: SupabaseClient;
   callerUserId: string;
@@ -188,7 +196,8 @@ interface CallGeminiOpts {
 export async function callGemini(
   opts: CallGeminiOpts,
 ): Promise<GeminiCallResult> {
-  const url = `${GEMINI_API_BASE}/models/${opts.model}:generateContent?key=${opts.apiKey}`;
+  // API key no header (não na URL, que aparece em logs de proxy/erro).
+  const url = `${GEMINI_API_BASE}/models/${opts.model}:generateContent`;
   const startedAt = Date.now();
 
   const body = {
@@ -199,6 +208,9 @@ export async function callGemini(
     generationConfig: {
       temperature: opts.temperature ?? 0.1,
       maxOutputTokens: opts.maxOutputTokens ?? 32768,
+      ...(opts.thinkingBudget != null
+        ? { thinkingConfig: { thinkingBudget: opts.thinkingBudget } }
+        : {}),
       ...(opts.responseJson !== false
         ? { responseMimeType: 'application/json' }
         : {}),
@@ -207,7 +219,7 @@ export async function callGemini(
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': opts.apiKey },
     body: JSON.stringify(body),
   });
 
@@ -220,7 +232,7 @@ export async function callGemini(
   }
 
   // Mascarar a API key na URL antes de logar
-  const safeUrl = url.replace(/key=[^&]+/, 'key=***');
+  const safeUrl = url;
   await logIntegration(opts.admin, {
     user_id: opts.callerUserId,
     licitacao_id: opts.licitacaoId ?? null,
@@ -269,7 +281,7 @@ export async function callGemini(
 
   const candidates = (parsed as {
     candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       finishReason?: string;
     }>;
   }).candidates;
@@ -277,7 +289,12 @@ export async function callGemini(
     throw new GeminiError(502, 'Gemini não retornou candidates.', parsed);
   }
   const finishReason = candidates[0].finishReason;
-  const text = candidates[0].content?.parts?.[0]?.text ?? null;
+  // Junta todas as partes de texto (a resposta pode vir em mais de uma) e
+  // ignora partes de "pensamento". Antes só a primeira parte era lida.
+  const textParts = (candidates[0].content?.parts ?? [])
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text as string);
+  const text = textParts.length > 0 ? textParts.join('') : null;
   if (!text) {
     throw new GeminiError(
       502,

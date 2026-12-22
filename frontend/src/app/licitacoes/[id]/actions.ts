@@ -3,6 +3,26 @@
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { revalidatePath } from 'next/cache';
+import { exigirEdicaoLicitacao, exigirPapel } from '@/lib/auth';
+import {
+  calcularPropostaItens,
+  celulaCsv,
+  type ItemCalculo,
+  type ItemResultado,
+  type ResultadoCalculo,
+} from '@/lib/calculo-proposta';
+import { normalizeClasse, normalizeFonte as normalizarFonte } from '@/lib/fonte';
+
+// Autorização: perfil ativo e editor da licitação (dono ou admin). As
+// Server Actions usam o service-role, então a checagem tem que ser aqui.
+async function negarEdicao(licitacaoId: string): Promise<string | null> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Sem permissão.';
+  }
+}
 
 interface ActionResult {
   ok?: boolean;
@@ -35,6 +55,8 @@ export async function otimizarPdfs(
   total_depois_bytes?: number;
   total_reducao_pct?: number;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -94,6 +116,8 @@ export async function classificarPaginasPdf(
   total_paginas_descartaveis?: number;
   total_reducao_estimada_pct?: number;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -149,6 +173,8 @@ export async function cortarPaginasPdf(
   }>;
   total_reducao_pct?: number;
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -190,6 +216,8 @@ export async function startExtraction(
   _arquivoId: string | null,
   provider: 'gemini' | 'anthropic' = 'gemini',
 ): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const {
     data: { session },
@@ -228,6 +256,8 @@ export async function saveExtractionEdits(
   extracaoId: string,
   jsonCorrigido: { cabecalho: Record<string, unknown>; itens: ExtractedItem[] },
 ): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -238,7 +268,26 @@ export async function saveExtractionEdits(
   // + dono da revisão; checagem extra abaixo via licitacao_id).
   const admin = createAdminClient();
 
-  // 1) Salva json_corrigido + marca quem revisou
+  const { data: extr } = await admin
+    .from('extracoes_ocr')
+    .select('id')
+    .eq('id', extracaoId)
+    .eq('licitacao_id', licitacaoId)
+    .maybeSingle();
+  if (!extr) return { error: 'Extração não pertence a esta licitação.' };
+
+  // 1) Itens e subitens numa transação só (gravar_itens_orcamento): ou grava
+  //    tudo ou nada. Antes eram três passos soltos (apaga, reinsere, insere
+  //    subitens) e uma falha no meio deixava o orçamento pela metade.
+  const montagem = montarItensGravacao(jsonCorrigido.itens as unknown as ItemEntrada[]);
+  const { error: gravErr } = await admin.rpc('gravar_itens_orcamento', {
+    p_licitacao_id: licitacaoId,
+    p_extracao_id: extracaoId,
+    p_itens: montagem.itens,
+  });
+  if (gravErr) return { error: `Falha ao gravar itens: ${gravErr.message}` };
+
+  // 2) Só depois marca a revisão (json_corrigido + quem revisou).
   const { error: extrErr } = await admin
     .from('extracoes_ocr')
     .update({
@@ -249,119 +298,7 @@ export async function saveExtractionEdits(
     })
     .eq('id', extracaoId)
     .eq('licitacao_id', licitacaoId);
-  if (extrErr) return { error: `Falha ao salvar revisão: ${extrErr.message}` };
-
-  // 2) Re-popula composicoes_extraidas (cascade limpa composicao_propria_itens)
-  const { error: delErr } = await admin
-    .from('composicoes_extraidas')
-    .delete()
-    .eq('licitacao_id', licitacaoId)
-    .eq('extracao_id', extracaoId);
-  if (delErr) return { error: `Falha ao limpar composições antigas: ${delErr.message}` };
-
-  // Mesmo padrão do extracao-edital (Edge Function) e importarJsonManual:
-  // item_codigo duplicado no JSON editado (blocos/etapas que repetem
-  // numeração, ou edição manual do orçamentista introduzindo um código já
-  // usado) colide com UNIQUE(licitacao_id, item_codigo) e derruba o
-  // INSERT inteiro. Desambigua com sufixo "#N" antes de gravar.
-  const codigoVistoEdicao = new Map<string, number>();
-  const composicoesRows = jsonCorrigido.itens.map((item, idx) => {
-    const fonteNormalizada = normalizeFonte(item.fonte);
-    const adaptCheck = detectarCodigoAdaptado(fonteNormalizada, item.codigo);
-    const fonteFinal = adaptCheck.reclassificarComoPropria ? 'PROPRIA' : fonteNormalizada;
-
-    const ocorrencia = (codigoVistoEdicao.get(item.item_codigo) ?? 0) + 1;
-    codigoVistoEdicao.set(item.item_codigo, ocorrencia);
-    const itemCodigoFinal =
-      ocorrencia > 1 ? `${item.item_codigo}#${ocorrencia}` : item.item_codigo;
-
-    let metadata: Record<string, unknown> = {};
-    if (item.fonte && fonteNormalizada === 'OUTRA' && item.fonte.toUpperCase() !== 'OUTRA') {
-      metadata = { fonte_original: item.fonte };
-    }
-    if (adaptCheck.reclassificarComoPropria) {
-      metadata = {
-        ...metadata,
-        fonte_original: item.fonte ?? null,
-        codigo_original: item.codigo ?? null,
-        reclassificada_motivo: adaptCheck.motivo,
-      };
-    }
-    if (ocorrencia > 1) {
-      metadata = { ...metadata, item_codigo_original: item.item_codigo };
-    }
-    return {
-      licitacao_id: licitacaoId,
-      extracao_id: extracaoId,
-      item_codigo: itemCodigoFinal,
-      item_nivel: item.nivel,
-      item_pai_codigo: item.pai,
-      tipo_linha: item.tipo,
-      codigo: item.codigo,
-      fonte: fonteFinal,
-      descricao: item.descricao,
-      unidade: item.unidade,
-      quantidade: item.quantidade,
-      preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
-      preco_unitario_com_bdi: item.preco_unitario_com_bdi,
-      preco_total: item.preco_total,
-      ordem: idx,
-      metadata,
-    };
-  });
-
-  if (composicoesRows.length > 0) {
-    // upsert (não insert puro): protege contra sobra de linhas de outro
-    // extracao_id pra mesma licitação, que o DELETE acima (escopado por
-    // extracao_id) não alcança.
-    const { error: insErr } = await admin
-      .from('composicoes_extraidas')
-      .upsert(composicoesRows, { onConflict: 'licitacao_id,item_codigo' });
-    if (insErr) return { error: `Falha ao reinserir composições: ${insErr.message}` };
-  }
-
-  // 3) Re-insere os sub-itens das composições próprias.
-  // Pareado por índice (ordem 0..n-1), não por item_codigo — códigos podem
-  // ter sido desambiguados acima e deixar de ser únicos por si só.
-  const { data: persistidas, error: relerErr } = await admin
-    .from('composicoes_extraidas')
-    .select('id')
-    .eq('licitacao_id', licitacaoId)
-    .eq('extracao_id', extracaoId)
-    .order('ordem');
-  if (relerErr || !persistidas) {
-    return { error: 'Falha ao reler composições.' };
-  }
-
-  const subRows: Array<Record<string, unknown>> = [];
-  for (let itemIdx = 0; itemIdx < jsonCorrigido.itens.length; itemIdx++) {
-    const item = jsonCorrigido.itens[itemIdx];
-    if (item.fonte !== 'PROPRIA' || !item.composicao_propria?.itens) continue;
-    const compId = persistidas[itemIdx]?.id as string | undefined;
-    if (!compId) continue;
-    item.composicao_propria.itens.forEach((sub, i) => {
-      subRows.push({
-        composicao_extraida_id: compId,
-        classe: sub.classe,
-        codigo: sub.codigo ?? null,
-        fonte: sub.fonte,
-        descricao: sub.descricao,
-        unidade: sub.unidade ?? null,
-        coeficiente: sub.coeficiente,
-        preco_unitario: sub.preco_unitario ?? null,
-        preco_total: sub.preco_unitario != null
-          ? sub.coeficiente * sub.preco_unitario
-          : null,
-        ordem: i,
-      });
-    });
-  }
-  if (subRows.length > 0) {
-    const { error: subErr } = await admin
-      .from('composicao_propria_itens')
-      .insert(subRows);
-    if (subErr) return { error: `Falha ao gravar sub-itens: ${subErr.message}` };
-  }
+  if (extrErr) return { error: `Itens gravados, mas falhou ao marcar a revisão: ${extrErr.message}` };
 
   revalidatePath(`/licitacoes/${licitacaoId}`);
   return { ok: true };
@@ -370,6 +307,8 @@ export async function saveExtractionEdits(
 export async function approveExtraction(
   licitacaoId: string,
 ): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   // Transição: aguardando_revisao_humana → criando_composicoes_edital
   // (é o próximo estado válido segundo a state machine)
@@ -451,8 +390,12 @@ function validateManualJson(raw: unknown): ManualJson {
 }
 
 function stripCodeFences(s: string): string {
-  const m = s.match(/```(?:json)?\s*([\s\S]*?)```/);
-  return m ? m[1].trim() : s.trim();
+  // Aceita bloco sem a cerca de fechamento (resposta de LLM cortada).
+  const t = s.trim();
+  const ini = t.indexOf('```');
+  if (ini < 0) return t;
+  const m = t.slice(ini).match(/^```(?:json)?\s*([\s\S]*?)(?:```|$)/);
+  return m ? m[1].trim() : t;
 }
 
 /**
@@ -560,30 +503,117 @@ function tryParseTruncatedJSON(raw: string): {
 
 // Valores aceitos pelo enum `fonte_referencia` no Postgres. Manter
 // sincronizado com a migration de bases (SQL ALTER TYPE ADD VALUE).
-const FONTES_VALIDAS = new Set([
-  'SINAPI', 'SICRO', 'SICRO3', 'SEINFRA', 'ORSE', 'SBC', 'PROPRIA', 'OUTRA',
-  'SEDOP', 'SETOP', 'EMBASA', 'FDE', 'CPOS', 'SUDECAP', 'IOPES', 'AGESUL',
-  'EMOP', 'SCO', 'DERPR', 'CAEMA', 'CAERN', 'COMPESA', 'SIURB', 'AGETOP', 'MAPP',
-]);
-
-/** Normaliza `fonte` do JSON extraído pra um valor aceito pelo enum do banco.
- * Aceita variantes comuns vindas do LLM (SICRO/SICRO3, SICRO2 antigo, etc) e
- * cai em "OUTRA" como fallback defensivo pra não quebrar o insert. */
+// Mesmas regras da Edge Function (lib/fonte.ts é cópia de
+// supabase/functions/_shared/fonte.ts; o teste garante que não divergem).
 function normalizeFonte(raw: string | null | undefined): string | null {
-  if (raw == null) return null;
-  const u = String(raw).toUpperCase().trim();
-  if (!u) return null;
-  // Normalizações conhecidas
-  if (u === 'SICRO2' || u === 'SICRO 2') return 'SICRO';
-  if (u.startsWith('SICRO')) return u.includes('3') ? 'SICRO3' : 'SICRO';
-  if (u.startsWith('AGETOP')) return 'AGETOP';
-  if (u.startsWith('SIURB')) return 'SIURB';
-  // Aceita direto se está no enum
-  if (FONTES_VALIDAS.has(u)) return u;
-  // Fallback defensivo: bancos desconhecidos viram OUTRA pro insert
-  // não quebrar. Edge Function depois loga warning específico no
-  // cadastro pra o usuário ver no painel.
-  return 'OUTRA';
+  return normalizarFonte(raw).fonte;
+}
+
+interface SubitemEntrada {
+  classe?: string | null;
+  codigo?: string | null;
+  fonte?: string | null;
+  descricao?: string | null;
+  unidade?: string | null;
+  coeficiente?: number | string | null;
+  preco_unitario?: number | string | null;
+}
+
+interface ItemEntrada {
+  item_codigo: string;
+  nivel: number;
+  pai: string | null;
+  tipo: 'grupo' | 'servico';
+  codigo: string | null;
+  fonte: string | null;
+  descricao: string;
+  unidade: string | null;
+  quantidade: number | null;
+  preco_unitario_sem_bdi: number | null;
+  preco_unitario_com_bdi: number | null;
+  preco_total: number | null;
+  composicao_propria?: { itens?: SubitemEntrada[] } | null;
+}
+
+/**
+ * Converte itens (revisão manual ou JSON importado) no formato do RPC
+ * gravar_itens_orcamento, que grava tudo numa transação. Regras:
+ * - fonte normalizada pelo enum; desconhecida vira OUTRA com o original na metadata;
+ * - código adaptado (sufixo -A, "COMPOSIÇÃO 07"...) vira PROPRIA;
+ * - subitens seguem qualquer item cuja fonte FINAL seja PROPRIA (antes só
+ *   passavam se o texto fosse exatamente "PROPRIA" e se perdiam em
+ *   "Própria", "CPU" ou itens reclassificados);
+ * - item_codigo repetido recebe sufixo #N.
+ */
+function montarItensGravacao(itens: ItemEntrada[]) {
+  const vistos = new Map<string, number>();
+  let reclassificadas = 0;
+  let subitensDescartados = 0;
+  const out = itens.map((item) => {
+    const fonteNormalizada = normalizeFonte(item.fonte);
+    const adapt = detectarCodigoAdaptado(fonteNormalizada, item.codigo);
+    const fonteFinal = adapt.reclassificarComoPropria ? 'PROPRIA' : fonteNormalizada;
+    if (adapt.reclassificarComoPropria) reclassificadas++;
+
+    const n = (vistos.get(item.item_codigo) ?? 0) + 1;
+    vistos.set(item.item_codigo, n);
+
+    const metadata: Record<string, unknown> = {};
+    if (item.fonte && fonteNormalizada === 'OUTRA' && item.fonte.toUpperCase() !== 'OUTRA') {
+      metadata.fonte_original = item.fonte;
+    }
+    if (adapt.reclassificarComoPropria) {
+      metadata.fonte_original = item.fonte ?? null;
+      metadata.codigo_original = item.codigo ?? null;
+      metadata.reclassificada_motivo = adapt.motivo;
+    }
+    if (n > 1) metadata.item_codigo_original = item.item_codigo;
+
+    const subitens: Array<Record<string, unknown>> = [];
+    if (fonteFinal === 'PROPRIA') {
+      for (const sub of item.composicao_propria?.itens ?? []) {
+        const coef = sub.coeficiente == null || sub.coeficiente === '' ? NaN : Number(sub.coeficiente);
+        const descricao = String(sub.descricao ?? '').trim();
+        if (!Number.isFinite(coef) || !descricao) {
+          subitensDescartados++;
+          continue;
+        }
+        const pu = sub.preco_unitario == null || sub.preco_unitario === '' ? null : Number(sub.preco_unitario);
+        subitens.push({
+          classe: normalizeClasse(sub.classe),
+          codigo: sub.codigo ? String(sub.codigo) : null,
+          fonte: normalizeFonte(sub.fonte) ?? 'OUTRA',
+          descricao,
+          unidade: sub.unidade ? String(sub.unidade) : null,
+          coeficiente: coef,
+          preco_unitario: pu != null && Number.isFinite(pu) ? pu : null,
+        });
+      }
+    }
+
+    return {
+      item_codigo: n > 1 ? `${item.item_codigo}#${n}` : item.item_codigo,
+      item_nivel: item.nivel,
+      item_pai_codigo: item.pai,
+      tipo_linha: item.tipo,
+      codigo: item.codigo,
+      fonte: fonteFinal,
+      descricao: item.descricao,
+      unidade: item.unidade,
+      quantidade: item.quantidade,
+      preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
+      preco_unitario_com_bdi: item.preco_unitario_com_bdi,
+      preco_total: item.preco_total,
+      metadata,
+      subitens,
+    };
+  });
+  return {
+    itens: out,
+    reclassificadas,
+    subitensDescartados,
+    totalSubitens: out.reduce((s, i) => s + i.subitens.length, 0),
+  };
 }
 
 export async function importarExtracaoManual(
@@ -591,6 +621,8 @@ export async function importarExtracaoManual(
   jsonText: string,
   source: 'notebooklm' | 'claude_code' | 'outro',
 ): Promise<ImportarManualResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const t0 = Date.now();
   try {
   console.log('[importar] start', { licitacaoId, source, jsonLen: jsonText.length });
@@ -655,35 +687,8 @@ export async function importarExtracaoManual(
     return { error: 'Suba pelo menos um arquivo antes de importar o JSON.' };
   }
 
-  // Limpa extrações antigas — ORDEM IMPORTA porque composicoes_extraidas
-  // referencia extracoes_ocr com NO ACTION (não CASCADE). Apagar composicoes
-  // primeiro também CASCADE-deleta composicao_propria_itens.
-  // Sem isso, a DELETE em extracoes_ocr falha com FK 23503 e a action segue
-  // ignorando o erro → INSERT em composicoes_extraidas colide com UNIQUE
-  // (licitacao_id, item_codigo) → ação fica em loop/timeout silencioso.
-  const { error: delCompsErr } = await admin
-    .from('composicoes_extraidas')
-    .delete()
-    .eq('licitacao_id', licitacaoId);
-  if (delCompsErr) {
-    console.error('[importar] delete composicoes_extraidas FAILED', delCompsErr);
-    return {
-      error: `Falha ao limpar composições antigas: ${delCompsErr.message}`,
-    };
-  }
-  const { error: delExtrErr } = await admin
-    .from('extracoes_ocr')
-    .delete()
-    .eq('licitacao_id', licitacaoId);
-  if (delExtrErr) {
-    console.error('[importar] delete extracoes_ocr FAILED', delExtrErr);
-    return {
-      error: `Falha ao limpar extrações antigas: ${delExtrErr.message}`,
-    };
-  }
-  console.log('[importar] cleared old extracoes + composicoes', {
-    ms: Date.now() - t0,
-  });
+  // Extrações anteriores ficam no histórico (antes eram apagadas). Os itens
+  // da licitação são substituídos de uma vez pelo RPC transacional abaixo.
 
   // Atualiza campos do cabeçalho na licitação (BDI, bases, municipio, etc.).
   // Faltava: sem isso, orcafascio-cadastrar-edital builda grupos sem municipio
@@ -712,8 +717,8 @@ export async function importarExtracaoManual(
       municipio: cabecalho.municipio ?? null,
       uf,
       orgao_licitante: cabecalho.orgao ?? null,
-      bdi_referencia_edital: bdiNum,
-      leis_sociais_referencia: leisNum,
+      ...(bdiNum != null && Number.isFinite(bdiNum) ? { bdi_referencia_edital: bdiNum } : {}),
+      ...(leisNum != null && Number.isFinite(leisNum) ? { leis_sociais_referencia: leisNum } : {}),
       ...(bases && bases.length > 0 ? { bases_referencia: bases } : {}),
     })
     .eq('id', licitacaoId);
@@ -727,7 +732,7 @@ export async function importarExtracaoManual(
       arquivo_id: arquivoId,
       llm_provider: meta.provider,
       llm_model: meta.model,
-      prompt_versao: 'pavcon-extracao-edital-v1',
+      prompt_versao: 'pavcon-extracao-manual',
       status: 'sucesso',
       json_extraido: parsed,
       tokens_input: 0,
@@ -745,145 +750,29 @@ export async function importarExtracaoManual(
   const extracaoId = extr.id as string;
   console.log('[importar] extracao_ocr created', { ms: Date.now() - t0, extracaoId });
 
-  // Insere composicoes_extraidas — fonte normalizada pelo enum + detecção
-  // automática de códigos adaptados (SINAPI/ORSE com sufixo "-ADAP", "-A",
-  // "adaptado" OU texto literal "COMPOSIÇÃO XX"): reclassifica como PROPRIA
-  // pra criar uma composição própria no MyBase em vez de tentar resolver
-  // um code inexistente que zera o preço.
-  let reclassificadas = 0;
-
-  // Mesmo padrão do extracao-edital (Edge Function): planilhas com múltiplos
-  // blocos/etapas às vezes repetem item_codigo entre blocos, e o LLM usado
-  // pra gerar o JSON manual (NotebookLM/Claude) também pode repetir um
-  // código por erro de leitura. Como composicoes_extraidas tem
-  // UNIQUE(licitacao_id, item_codigo), duplicata dentro do lote derrubava o
-  // INSERT inteiro. Desambigua com sufixo "#N" antes de gravar.
-  const codigoOcorrenciaManual = new Map<string, number>();
-  const codigosDuplicadosManual = new Set<string>();
-  for (const item of parsed.itens) {
-    const n = (codigoOcorrenciaManual.get(item.item_codigo) ?? 0) + 1;
-    codigoOcorrenciaManual.set(item.item_codigo, n);
-    if (n > 1) codigosDuplicadosManual.add(item.item_codigo);
-  }
-  if (codigosDuplicadosManual.size > 0) {
-    console.log(`[importar] item_codigo duplicado no JSON manual, desambiguado: ${[...codigosDuplicadosManual].join(', ')}`);
-  }
-
-  const codigoVistoManual = new Map<string, number>();
-  const compRows = parsed.itens.map((item, idx) => {
-    const fonteNormalizada = normalizeFonte(item.fonte);
-    const adaptCheck = detectarCodigoAdaptado(fonteNormalizada, item.codigo);
-    const fonteFinal = adaptCheck.reclassificarComoPropria ? 'PROPRIA' : fonteNormalizada;
-    if (adaptCheck.reclassificarComoPropria) reclassificadas++;
-
-    const ocorrencia = (codigoVistoManual.get(item.item_codigo) ?? 0) + 1;
-    codigoVistoManual.set(item.item_codigo, ocorrencia);
-    const itemCodigoFinal =
-      ocorrencia > 1 ? `${item.item_codigo}#${ocorrencia}` : item.item_codigo;
-
-    // Metadata: rastreabilidade pra fonte original quando reclassificamos
-    let metadata: Record<string, unknown> = {};
-    if (item.fonte && fonteNormalizada === 'OUTRA' && item.fonte.toUpperCase() !== 'OUTRA') {
-      metadata = { fonte_original: item.fonte };
-    }
-    if (adaptCheck.reclassificarComoPropria) {
-      metadata = {
-        ...metadata,
-        fonte_original: item.fonte ?? null,
-        codigo_original: item.codigo ?? null,
-        reclassificada_motivo: adaptCheck.motivo,
-      };
-    }
-    if (ocorrencia > 1) {
-      metadata = { ...metadata, item_codigo_original: item.item_codigo };
-    }
-
-    return {
-      licitacao_id: licitacaoId,
-      extracao_id: extracaoId,
-      item_codigo: itemCodigoFinal,
-      item_nivel: item.nivel,
-      item_pai_codigo: item.pai,
-      tipo_linha: item.tipo,
-      codigo: item.codigo,
-      fonte: fonteFinal,
-      descricao: item.descricao,
-      unidade: item.unidade,
-      quantidade: item.quantidade,
-      preco_unitario_sem_bdi: item.preco_unitario_sem_bdi,
-      preco_unitario_com_bdi: item.preco_unitario_com_bdi,
-      preco_total: item.preco_total,
-      ordem: idx,
-      metadata,
-    };
+  // Itens + subitens das composições próprias numa transação só.
+  const montagem = montarItensGravacao(parsed.itens as unknown as ItemEntrada[]);
+  const { data: gravado, error: gravErr } = await admin.rpc('gravar_itens_orcamento', {
+    p_licitacao_id: licitacaoId,
+    p_extracao_id: extracaoId,
+    p_itens: montagem.itens,
   });
-  if (reclassificadas > 0) {
-    console.log(`[importar] ${reclassificadas} items reclassificados de SINAPI/ORSE pra PROPRIA por sufixo de adaptação`);
+  if (gravErr) {
+    console.error('[importar] gravar_itens_orcamento FAILED', gravErr);
+    await admin
+      .from('extracoes_ocr')
+      .update({ status: 'falha', erro_detalhe: `Falha ao gravar itens: ${gravErr.message}`.slice(0, 2000) })
+      .eq('id', extracaoId);
+    return { error: `Falha ao gravar os itens: ${gravErr.message}` };
   }
-  // upsert (não insert puro): se a limpeza acima (delete composicoes_extraidas)
-  // não pegar tudo por algum motivo, sobrescreve em vez de colidir com a
-  // mesma unique constraint (licitacao_id, item_codigo).
-  const { error: cErr } = await admin
-    .from('composicoes_extraidas')
-    .upsert(compRows, { onConflict: 'licitacao_id,item_codigo' });
-  if (cErr) {
-    console.error('[importar] composicoes_extraidas insert FAILED', cErr);
-    return { error: `Falha ao gravar composicoes_extraidas: ${cErr.message}` };
-  }
-  // Pareado por índice (ordem 0..n-1), não por item_codigo — códigos podem
-  // ter sido desambiguados acima e deixar de ser únicos por si só.
-  const { data: persistidas, error: persistErr } = await admin
-    .from('composicoes_extraidas')
-    .select('id')
-    .eq('licitacao_id', licitacaoId)
-    .eq('extracao_id', extracaoId)
-    .order('ordem');
-  if (persistErr || !persistidas) {
-    console.error('[importar] releitura composicoes_extraidas FAILED', persistErr);
-    return { error: `Falha ao reler composicoes_extraidas: ${persistErr?.message}` };
-  }
-  console.log('[importar] composicoes inseridas', {
+  const compRows = montagem.itens;
+  const subRows = { length: montagem.totalSubitens };
+  console.log('[importar] itens gravados', {
     ms: Date.now() - t0,
-    count: persistidas.length,
+    gravado,
+    reclassificadas: montagem.reclassificadas,
+    subitens_descartados: montagem.subitensDescartados,
   });
-
-  // Insere composicao_propria_itens
-  const subRows: Array<Record<string, unknown>> = [];
-  for (let itemIdx = 0; itemIdx < parsed.itens.length; itemIdx++) {
-    const item = parsed.itens[itemIdx];
-    if (item.fonte !== 'PROPRIA' || !item.composicao_propria?.itens) continue;
-    const compId = persistidas[itemIdx]?.id as string | undefined;
-    if (!compId) continue;
-    item.composicao_propria.itens.forEach((sub, i) => {
-      subRows.push({
-        composicao_extraida_id: compId,
-        classe: sub.classe,
-        codigo: sub.codigo ?? null,
-        fonte: sub.fonte,
-        descricao: sub.descricao,
-        unidade: sub.unidade ?? null,
-        coeficiente: sub.coeficiente,
-        preco_unitario: sub.preco_unitario ?? null,
-        preco_total: sub.preco_unitario != null
-          ? sub.coeficiente * sub.preco_unitario
-          : null,
-        ordem: i,
-      });
-    });
-  }
-  if (subRows.length > 0) {
-    const { error: subErr } = await admin
-      .from('composicao_propria_itens')
-      .insert(subRows);
-    if (subErr) {
-      console.error('[importar] composicao_propria_itens insert FAILED', subErr);
-      return { error: `Falha ao gravar sub-itens: ${subErr.message}` };
-    }
-    console.log('[importar] sub-itens inseridos', {
-      ms: Date.now() - t0,
-      count: subRows.length,
-    });
-  }
 
   // Transições: rascunho/aguardando_extracao → extraindo → extracao_concluida → aguardando_revisao_humana
   if (licitacao.status === 'rascunho') {
@@ -927,6 +816,8 @@ export async function cadastrarNoOrcafascio(
   itens_adicionados?: number;
   warnings?: string[];
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -1000,6 +891,8 @@ export async function cadastrarOrcamentoCompleto(
     warnings?: string[];
   };
 }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
@@ -1122,44 +1015,15 @@ export async function cadastrarOrcamentoCompleto(
 //   - SINAPI/SICRO/etc: estimado por banco via tabela hardcoded (próx iter:
 //     buscar do Orçafascio). % conservador defensável em primeira aproximação.
 
-const PCT_MO_DEFAULT_POR_BANCO: Record<string, number> = {
-  // Aproximações públicas — em obras civis típicas. Ajustar por edital.
-  SINAPI: 27,
-  SICRO: 15,
-  SICRO3: 15,
-  SEINFRA: 25,
-  ORSE: 25,
-  SBC: 25,
-  SETOP: 22,
-  EMBASA: 25,
-  OUTRA: 25,
-};
+// Fórmula e arredondamento: ver src/lib/calculo-proposta.ts (cópia idêntica de
+// supabase/functions/_shared/calculo-proposta.ts, a mesma usada pela Edge
+// Function que cadastra a proposta). Este arquivo NÃO calcula nada por conta
+// própria: o valor mostrado aqui é o mesmo que o servidor vai aplicar.
 
-interface PropostaItem {
-  item_codigo: string;
-  descricao: string;
-  fonte: string | null;
-  codigo: string | null;
-  quantidade: number;
-  unidade: string | null;
-  pu_edital_sem_bdi: number;
-  pu_edital_com_bdi: number;
-  total_edital: number;
-  custo_mo_item: number;
-  custo_outros_item: number;
-  pct_mo: number;
-  pu_proposta_sem_bdi: number;
-  pu_proposta_com_bdi: number;
-  total_proposta: number;
-  desconto_efetivo_item_pct: number;
-  metodo_mo: 'exato_propria' | 'estimado_banco' | 'sem_mo';
-  obs: string;
-}
-
-interface PropostaResult {
+export interface PropostaResult extends Partial<ResultadoCalculo> {
   ok?: boolean;
   error?: string;
-  bdi_edital: number;
+  bdi_edital: number | null;
   desconto_solicitado_pct: number;
   total_edital_com_bdi: number;
   total_proposta_com_bdi: number;
@@ -1167,18 +1031,91 @@ interface PropostaResult {
   desconto_efetivo_global_pct: number;
   custo_mo_preservado: number;
   custo_outros_descontavel: number;
-  itens: PropostaItem[];
+  itens: ItemResultado[];
   alertas: string[];
+  requer_aceite_mo_estimada?: boolean;
+  itens_mo_estimada?: number;
 }
 
-// Calcula a proposta sem cadastrar no Orçafascio. Pode ser chamado várias
-// vezes pra ajustar o desconto e ver o impacto antes de gerar.
+async function carregarItensProposta(licitacaoId: string): Promise<
+  { error: string } | { bdi: number; itens: ItemCalculo[] }
+> {
+  const admin = createAdminClient();
+  const { data: lic } = await admin
+    .from('licitacoes')
+    .select('id, bdi_referencia_edital')
+    .eq('id', licitacaoId)
+    .maybeSingle();
+  if (!lic) return { error: 'Licitação não encontrada.' };
+
+  let bdi: number | null = lic.bdi_referencia_edital != null ? Number(lic.bdi_referencia_edital) : null;
+  if (bdi == null) {
+    const { data: extr } = await admin
+      .from('extracoes_ocr')
+      .select('json_corrigido, json_extraido')
+      .eq('licitacao_id', licitacaoId)
+      .in('status', ['sucesso', 'revisada_humano'])
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const cab = ((extr?.json_corrigido ?? extr?.json_extraido) as
+      { cabecalho?: { bdi_percentual?: number | string } } | null)?.cabecalho;
+    if (cab?.bdi_percentual != null && cab.bdi_percentual !== '') bdi = Number(cab.bdi_percentual);
+  }
+  if (bdi == null || !Number.isFinite(bdi)) {
+    return { error: 'BDI do edital não informado. Preencha o BDI na revisão da extração.' };
+  }
+
+  const { data: comps } = await admin
+    .from('composicoes_extraidas')
+    .select('id, item_codigo, descricao, fonte, codigo, quantidade, unidade, preco_unitario_sem_bdi, preco_unitario_com_bdi, ordem')
+    .eq('licitacao_id', licitacaoId)
+    .eq('tipo_linha', 'servico')
+    .order('ordem', { ascending: true });
+  if (!comps || comps.length === 0) return { error: 'Nenhuma composição extraída.' };
+
+  const propriaIds = comps
+    .filter((c) => String(c.fonte ?? '').toUpperCase() === 'PROPRIA')
+    .map((c) => c.id as string);
+  const subs = new Map<string, NonNullable<ItemCalculo['subitens']>>();
+  if (propriaIds.length > 0) {
+    const { data } = await admin
+      .from('composicao_propria_itens')
+      .select('composicao_extraida_id, classe, unidade, descricao, coeficiente, preco_unitario')
+      .in('composicao_extraida_id', propriaIds);
+    for (const s of data ?? []) {
+      const k = s.composicao_extraida_id as string;
+      if (!subs.has(k)) subs.set(k, []);
+      subs.get(k)!.push(s);
+    }
+  }
+
+  return {
+    bdi,
+    itens: comps.map((c) => ({
+      id: c.id,
+      item_codigo: c.item_codigo,
+      descricao: c.descricao,
+      fonte: c.fonte,
+      codigo: c.codigo,
+      unidade: c.unidade,
+      quantidade: c.quantidade,
+      pu_sem_bdi: c.preco_unitario_sem_bdi,
+      pu_com_bdi: c.preco_unitario_com_bdi,
+      subitens: subs.get(c.id as string) ?? [],
+    })),
+  };
+}
+
+// Simula a proposta. Não grava nada: o valor só é gravado quando a proposta
+// é cadastrada e verificada no Orçafascio (Edge Function), e só vira oficial
+// na aprovação.
 export async function calcularProposta(
   licitacaoId: string,
   descontoPercentual: number,
 ): Promise<PropostaResult> {
   const empty: PropostaResult = {
-    bdi_edital: 0,
+    bdi_edital: null,
     desconto_solicitado_pct: descontoPercentual,
     total_edital_com_bdi: 0,
     total_proposta_com_bdi: 0,
@@ -1190,246 +1127,92 @@ export async function calcularProposta(
     alertas: [],
   };
   if (!Number.isFinite(descontoPercentual) || descontoPercentual <= 0 || descontoPercentual >= 100) {
-    return { ...empty, error: 'Desconto deve ser entre 0% e 100% (exclusivo).' };
+    return { ...empty, error: 'Desconto deve ficar entre 0% e 100%.' };
+  }
+  try {
+    await exigirPapel();
+  } catch (e) {
+    return { ...empty, error: (e as Error).message };
   }
 
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { ...empty, error: 'Não autenticado.' };
+  const dados = await carregarItensProposta(licitacaoId);
+  if ('error' in dados) return { ...empty, error: dados.error };
 
-  const admin = createAdminClient();
-
-  const { data: lic } = await admin
-    .from('licitacoes')
-    .select('id, status, bdi_referencia_edital')
-    .eq('id', licitacaoId)
-    .maybeSingle();
-  if (!lic) return { ...empty, error: 'Licitação não encontrada.' };
-
-  const { data: extr } = await admin
-    .from('extracoes_ocr')
-    .select('json_corrigido, json_extraido')
-    .eq('licitacao_id', licitacaoId)
-    .in('status', ['sucesso', 'revisada_humano'])
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  const cabecalho = ((extr?.json_corrigido ?? extr?.json_extraido) as
-    { cabecalho?: { bdi_percentual?: number | string } } | null)?.cabecalho;
-  const bdiEdital = Number(cabecalho?.bdi_percentual ?? lic.bdi_referencia_edital ?? 22);
-  const bdiMul = 1 + bdiEdital / 100;
-
-  const { data: comps } = await admin
-    .from('composicoes_extraidas')
-    .select(
-      'id, item_codigo, descricao, fonte, codigo, quantidade, unidade, preco_unitario_sem_bdi, preco_unitario_com_bdi, preco_total, tipo_linha, ordem',
-    )
-    .eq('licitacao_id', licitacaoId)
-    .eq('tipo_linha', 'servico')
-    .order('ordem', { ascending: true });
-
-  if (!comps || comps.length === 0) {
-    return { ...empty, bdi_edital: bdiEdital, error: 'Nenhuma composição extraída.' };
-  }
-
-  // Pega TODOS os sub-itens das composições PROPRIA pra calcular MO exato
-  const propriaIds = comps
-    .filter((c) => c.fonte === 'PROPRIA')
-    .map((c) => c.id);
-  const subitensPorComp = new Map<string, Array<{ classe: string; coeficiente: number; preco_unitario: number | null }>>();
-  if (propriaIds.length > 0) {
-    const { data: subs } = await admin
-      .from('composicao_propria_itens')
-      .select('composicao_extraida_id, classe, coeficiente, preco_unitario')
-      .in('composicao_extraida_id', propriaIds);
-    for (const s of subs ?? []) {
-      const k = s.composicao_extraida_id as string;
-      if (!subitensPorComp.has(k)) subitensPorComp.set(k, []);
-      subitensPorComp.get(k)!.push({
-        classe: String(s.classe ?? ''),
-        coeficiente: Number(s.coeficiente ?? 0),
-        preco_unitario: s.preco_unitario != null ? Number(s.preco_unitario) : null,
-      });
-    }
-  }
-
-  const itens: PropostaItem[] = [];
-  const alertas = new Set<string>();
-  let totalEditalCom = 0;
-  let totalPropostaCom = 0;
-  let totalMOPreservado = 0;
-  let totalOutrosDescontavel = 0;
-
-  for (const c of comps) {
-    const qty = Number(c.quantidade ?? 0);
-    const puEditalSem = Number(c.preco_unitario_sem_bdi ?? 0);
-    const puEditalCom = Number(c.preco_unitario_com_bdi ?? puEditalSem * bdiMul);
-    const totalEditalItem = puEditalCom * qty;
-    totalEditalCom += totalEditalItem;
-
-    // Calcula % de mão de obra do item
-    let pctMo = 0;
-    let metodo: PropostaItem['metodo_mo'] = 'sem_mo';
-    let obs = '';
-
-    if (c.fonte === 'PROPRIA') {
-      const subs = subitensPorComp.get(c.id) ?? [];
-      const moSum = subs
-        .filter((s) => s.classe === 'MAO_DE_OBRA')
-        .reduce((s, x) => s + x.coeficiente * (x.preco_unitario ?? 0), 0);
-      // O puEditalSem deveria ser ≈ Σ(coef*pu) dos sub-itens. Se for, dá o pct
-      // exato. Senão, é melhor estimar como ratio.
-      if (puEditalSem > 0) {
-        pctMo = Math.min(100, (moSum / puEditalSem) * 100);
-        metodo = 'exato_propria';
-      } else {
-        pctMo = PCT_MO_DEFAULT_POR_BANCO.OUTRA;
-        metodo = 'estimado_banco';
-        obs = 'PU edital zerado, usei % MO default';
-      }
-    } else if (c.fonte && c.fonte in PCT_MO_DEFAULT_POR_BANCO) {
-      pctMo = PCT_MO_DEFAULT_POR_BANCO[c.fonte];
-      metodo = 'estimado_banco';
-      obs = `% MO estimado por banco ${c.fonte} (${pctMo}%) — não auditado item a item`;
-      alertas.add(
-        `Composições ${c.fonte}: % MO estimado por média do banco. Pra precisão total, buscar decomposição real no Orçafascio (próx iteração).`,
-      );
-    } else if (c.fonte) {
-      pctMo = PCT_MO_DEFAULT_POR_BANCO.OUTRA;
-      metodo = 'estimado_banco';
-      obs = `Fonte ${c.fonte} não mapeada, usei ${pctMo}% MO default`;
-      alertas.add(`Fonte "${c.fonte}" sem % MO calibrado — usado fallback ${pctMo}%.`);
-    } else {
-      // Sem fonte → assume sem MO (composição manual sem decomposição)
-      pctMo = 0;
-      metodo = 'sem_mo';
-      obs = 'Sem fonte definida — desconto aplicado integralmente';
-    }
-
-    const custoTotalSemBdi = puEditalSem * qty;
-    const custoMoItem = custoTotalSemBdi * (pctMo / 100);
-    const custoOutrosItem = custoTotalSemBdi - custoMoItem;
-    const descontoR$Item = custoOutrosItem * (descontoPercentual / 100);
-    const custoTotalPropostaSemBdi = custoTotalSemBdi - descontoR$Item;
-    const puPropostaSem = qty > 0 ? custoTotalPropostaSemBdi / qty : 0;
-    const puPropostaCom = puPropostaSem * bdiMul;
-    const totalPropostaItem = puPropostaCom * qty;
-    totalPropostaCom += totalPropostaItem;
-    totalMOPreservado += custoMoItem * bdiMul;
-    totalOutrosDescontavel += custoOutrosItem * bdiMul;
-
-    const descontoEfetivoItemPct = totalEditalItem > 0
-      ? ((totalEditalItem - totalPropostaItem) / totalEditalItem) * 100
-      : 0;
-
-    itens.push({
-      item_codigo: c.item_codigo,
-      descricao: c.descricao,
-      fonte: c.fonte,
-      codigo: c.codigo,
-      quantidade: qty,
-      unidade: c.unidade,
-      pu_edital_sem_bdi: puEditalSem,
-      pu_edital_com_bdi: puEditalCom,
-      total_edital: totalEditalItem,
-      custo_mo_item: custoMoItem * bdiMul, // com BDI pra comparar com total
-      custo_outros_item: custoOutrosItem * bdiMul,
-      pct_mo: pctMo,
-      pu_proposta_sem_bdi: puPropostaSem,
-      pu_proposta_com_bdi: puPropostaCom,
-      total_proposta: totalPropostaItem,
-      desconto_efetivo_item_pct: descontoEfetivoItemPct,
-      metodo_mo: metodo,
-      obs,
+  let r: ResultadoCalculo;
+  try {
+    r = calcularPropostaItens(dados.itens, {
+      bdiPercentual: dados.bdi,
+      descontoPercentual,
     });
+  } catch (e) {
+    return { ...empty, bdi_edital: dados.bdi, error: (e as Error).message };
   }
 
-  const economia = totalEditalCom - totalPropostaCom;
-  const descontoEfetivoGlobalPct = totalEditalCom > 0
-    ? (economia / totalEditalCom) * 100
-    : 0;
-
-  // Persiste no banco
-  await admin
-    .from('licitacoes')
-    .update({
-      desconto_percentual: descontoPercentual,
-      valor_proposta_pavcon: totalPropostaCom,
-    })
-    .eq('id', licitacaoId);
-
-  revalidatePath(`/licitacoes/${licitacaoId}`);
+  // Indicadores só de exibição (MO preservada / parcela descontável, com BDI)
+  const fatorBdi = 1 + dados.bdi / 100;
+  let mo = 0;
+  let outros = 0;
+  for (const it of r.itens) {
+    mo += it.mo_unitario * it.quantidade * fatorBdi;
+    outros += (it.pu_edital_sem_bdi - it.mo_unitario) * it.quantidade * fatorBdi;
+  }
 
   return {
+    ...r,
     ok: true,
-    bdi_edital: bdiEdital,
+    bdi_edital: dados.bdi,
     desconto_solicitado_pct: descontoPercentual,
-    total_edital_com_bdi: totalEditalCom,
-    total_proposta_com_bdi: totalPropostaCom,
-    economia,
-    desconto_efetivo_global_pct: descontoEfetivoGlobalPct,
-    custo_mo_preservado: totalMOPreservado,
-    custo_outros_descontavel: totalOutrosDescontavel,
-    itens,
-    alertas: Array.from(alertas),
+    total_edital_com_bdi: r.total_edital,
+    total_proposta_com_bdi: r.total_proposta,
+    custo_mo_preservado: Math.round(mo * 100) / 100,
+    custo_outros_descontavel: Math.round(outros * 100) / 100,
   };
 }
 
-// Cadastra a proposta no Orçafascio: clona o orçamento base + aplica ajuste de valor.
-// O valor final passado pro Orçafascio é o calculado pela nossa regra MO-aware
-// (calcularProposta), garantindo que o total respeite "desconto não incide sobre MO".
-// O Orçafascio aplica o ajuste linearmente — o total bate, mas a divisão interna
-// por item segue o ajuste deles (desconta MO proporcionalmente). Documentamos isso.
+// Cadastra a proposta no Orçafascio. Quem calcula o valor é o servidor (Edge
+// Function, mesmo módulo de cálculo); daqui só vão o desconto, o aceite da MO
+// estimada e, para admin, um valor manual com motivo.
 export async function cadastrarPropostaOrcafascio(
   licitacaoId: string,
   descontoPercentual: number,
-  /** Valor alvo direto da proposta (em reais, COM BDI). Se passado, sobrescreve
-   * o cálculo MO-aware e o Orçafascio aplica ajustarValor exatamente nesse
-   * número. Útil quando o orçamentista já sabe o valor que quer (ex: porque
-   * o cálculo Pavcon não confere com o esperado, ou ele quer testar). */
-  valorAlvoDireto?: number,
-  /** WORKAROUND do bug Orçafascio: quando true, pula a chamada ajustarValor
-   * (que corrompe o budget às vezes). Backend só copia o budget base.
-   * O user aplica desconto manualmente no Orçafascio. Mais cliques mas
-   * funciona 100%. */
-  pularAjustarValor?: boolean,
+  opcoes: {
+    aceitarMoEstimada?: boolean;
+    valorOverride?: number;
+    motivoOverride?: string;
+  } = {},
 ): Promise<{
   ok?: boolean;
   error?: string;
+  codigo?: string;
   budget_id?: string;
   budget_url?: string;
   valor_aplicado?: number;
+  valor_calculado?: number;
+  total_edital?: number;
   warnings?: string[];
+  trace_id?: string;
+  orientacao?: string | null;
 }> {
+  try {
+    await exigirEdicaoLicitacao(licitacaoId);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return { error: 'Não autenticado.' };
 
-  // 1) Calcula a proposta com regra MO (idempotente — pode rodar de novo).
-  // SE veio valor alvo direto, ele tem prioridade sobre o cálculo.
-  let valorPropostaFinal: number;
-  if (Number.isFinite(valorAlvoDireto) && (valorAlvoDireto as number) > 0) {
-    valorPropostaFinal = valorAlvoDireto as number;
-  } else {
-    const proposta = await calcularProposta(licitacaoId, descontoPercentual);
-    if (proposta.error) return { error: `Falha no cálculo MO: ${proposta.error}` };
-    valorPropostaFinal = (proposta as { total_proposta_com_bdi: number }).total_proposta_com_bdi;
-  }
-
-  // 2) Pega credencial WEB
-  const { data: creds } = await supabase
+  const { data: creds } = await createAdminClient()
     .from('api_credentials')
-    .select('id, metadata')
+    .select('id, metadata, escopo, owner_id')
     .eq('provider', 'orcafascio')
     .eq('ativo', true);
   const cred = (creds ?? []).find(
-    (c) => (c.metadata as { auth_type?: string } | null)?.auth_type === 'web',
+    (c) => (c.metadata as { auth_type?: string } | null)?.auth_type === 'web' &&
+      (c.escopo !== 'pessoal' || c.owner_id === session.user.id),
   );
-  if (!cred) {
-    return { error: 'Nenhuma credencial Orçafascio "web" cadastrada.' };
-  }
+  if (!cred) return { error: 'Nenhuma credencial Orçafascio "web" disponível.' };
 
-  // 3) Chama Edge Function com o valor já MO-aware
   const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/orcafascio-cadastrar-proposta`;
   const res = await fetch(url, {
     method: 'POST',
@@ -1441,38 +1224,89 @@ export async function cadastrarPropostaOrcafascio(
       licitacao_id: licitacaoId,
       credential_id: cred.id,
       desconto_percentual: descontoPercentual,
-      valor_proposta: valorPropostaFinal,
-      skip_ajustar_valor: pularAjustarValor === true,
+      aceitar_mo_estimada: opcoes.aceitarMoEstimada === true,
+      ...(opcoes.valorOverride != null
+        ? { valor_override: opcoes.valorOverride, motivo_override: opcoes.motivoOverride ?? '' }
+        : {}),
     }),
   });
   const text = await res.text();
   let body: Record<string, unknown> = {};
-  try { body = JSON.parse(text); } catch {}
-
+  try { body = JSON.parse(text); } catch { /* resposta não-JSON */ }
   revalidatePath(`/licitacoes/${licitacaoId}`);
 
   if (!res.ok) {
+    const det = (body.details ?? {}) as Record<string, unknown>;
     return {
-      error: `Cadastro falhou (${res.status}): ${(body.error as string) ?? text.slice(0, 300)}`,
+      error: (body.error as string) ?? `Falha ao cadastrar a proposta (HTTP ${res.status}).`,
+      codigo: det.codigo as string | undefined,
+      trace_id: det.trace_id as string | undefined,
+      orientacao: (det.orientacao as string | null | undefined) ?? null,
     };
   }
-
-  // MUDANÇA: edge function agora SEMPRE salva o budget_id (mesmo se
-  // verificação falhar) porque o budget foi criado de fato — só a UI do
-  // Orçafascio pra abrir tá com bug intermitente. Devolve ok:true com
-  // warnings; UI mostra os warnings mas dá o link pro user testar.
   return {
     ok: true,
-    budget_id: body.budget_id as string | undefined,
-    budget_url: body.budget_url as string | undefined,
-    valor_aplicado: body.valor_aplicado as number | undefined,
-    warnings: body.warnings as string[] | undefined,
+    budget_id: body.budget_id as string,
+    budget_url: body.budget_url as string,
+    valor_aplicado: body.valor_aplicado as number,
+    valor_calculado: body.valor_calculado as number,
+    total_edital: body.total_edital as number,
+    warnings: (body.warnings as string[]) ?? [],
+    trace_id: body.trace_id as string,
   };
 }
 
+// Aprovação: só admin/aprovador, e não pode ser quem gerou a proposta (o
+// banco confere isso de novo na RPC aprovar_proposta, que grava o snapshot
+// imutável e trava a licitação).
+export async function aprovarProposta(
+  licitacaoId: string,
+  motivo?: string,
+): Promise<ActionResult> {
+  let u;
+  try {
+    u = await exigirPapel(['admin', 'aprovador']);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  const { error } = await createAdminClient(u.id).rpc('aprovar_proposta', {
+    p_licitacao_id: licitacaoId,
+    p_aprovador: u.id,
+    p_motivo: motivo?.trim() || null,
+  });
+  revalidatePath(`/licitacoes/${licitacaoId}`);
+  if (error) return { error: error.message };
+  return { ok: true };
+}
+
+// Reabre uma proposta aprovada como nova revisão (a aprovada fica guardada
+// como "substituída").
+export async function abrirNovaRevisao(
+  licitacaoId: string,
+  motivo: string,
+): Promise<ActionResult> {
+  let u;
+  try {
+    u = await exigirEdicaoLicitacao(licitacaoId);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  if (!motivo || motivo.trim().length < 10) {
+    return { error: 'Explique o motivo da nova revisão (mínimo 10 caracteres).' };
+  }
+  const { error } = await createAdminClient(u.id).rpc('abrir_nova_revisao', {
+    p_licitacao_id: licitacaoId,
+    p_usuario: u.id,
+    p_motivo: motivo.trim(),
+  });
+  revalidatePath(`/licitacoes/${licitacaoId}`);
+  if (error) return { error: error.message };
+  return { ok: true };
+}
+
 // Gera CSV pronto pra abrir no Excel/Google Sheets com a proposta detalhada.
-// Retorna string CSV (cliente faz o download via Blob).
-// CSV com separador ; pra Excel pt-BR não confundir com decimal.
+// Separador ; (Excel pt-BR). Células de texto escapadas contra injeção de
+// fórmula (=, +, -, @).
 export async function exportPropostaCSV(
   licitacaoId: string,
   descontoPercentual: number,
@@ -1481,57 +1315,39 @@ export async function exportPropostaCSV(
   if (proposta.error) return { error: proposta.error };
 
   const fmt = (n: number) => n.toFixed(2).replace('.', ',');
-  const esc = (s: string) => `"${s.replace(/"/g, '""')}"`;
+  const c = celulaCsv;
 
   const lines: string[] = [];
-  lines.push(
-    [
-      'Item',
-      'Descrição',
-      'Fonte',
-      'Código',
-      'Unidade',
-      'Qtd',
-      'PU Edital (com BDI)',
-      'Total Edital',
-      '% MO',
-      'Método MO',
-      'PU Proposta (com BDI)',
-      'Total Proposta',
-      'Desconto Efetivo %',
-      'Observação',
-    ].join(';'),
-  );
+  lines.push([
+    'Item', 'Descrição', 'Fonte', 'Código', 'Unidade', 'Qtd',
+    'PU Edital (com BDI)', 'Total Edital', '% MO', 'Método MO',
+    'PU Proposta (sem BDI)', 'PU Proposta (com BDI)', 'Total Proposta',
+    'Desconto Efetivo %', 'Observação',
+  ].join(';'));
   for (const it of proposta.itens) {
-    lines.push(
-      [
-        esc(it.item_codigo),
-        esc(it.descricao),
-        esc(it.fonte ?? ''),
-        esc(it.codigo ?? ''),
-        esc(it.unidade ?? ''),
-        fmt(it.quantidade),
-        fmt(it.pu_edital_com_bdi),
-        fmt(it.total_edital),
-        fmt(it.pct_mo),
-        esc(it.metodo_mo),
-        fmt(it.pu_proposta_com_bdi),
-        fmt(it.total_proposta),
-        fmt(it.desconto_efetivo_item_pct),
-        esc(it.obs),
-      ].join(';'),
-    );
+    lines.push([
+      c(it.item_codigo), c(it.descricao), c(it.fonte), c(it.codigo), c(it.unidade),
+      String(it.quantidade).replace('.', ','),
+      fmt(it.pu_edital_com_bdi), fmt(it.total_edital), fmt(it.pct_mo), c(it.metodo_mo),
+      fmt(it.pu_proposta_sem_bdi), fmt(it.pu_proposta_com_bdi), fmt(it.total_proposta),
+      fmt(it.desconto_efetivo_item_pct), c(it.obs),
+    ].join(';'));
   }
   lines.push('');
-  lines.push(`"RESUMO";"";"";"";"";"";"";${fmt(proposta.total_edital_com_bdi)};"";"";"";${fmt(proposta.total_proposta_com_bdi)};${fmt(proposta.desconto_efetivo_global_pct)};"Economia: ${fmt(proposta.economia)}"`);
-  lines.push(`"";;"BDI edital: ${fmt(proposta.bdi_edital)}%";"";"Desconto solicitado: ${fmt(descontoPercentual)}%";"";"";"";"";"";"";"";"";""`);
-  lines.push(`"";;"MO preservada: ${fmt(proposta.custo_mo_preservado)}";"";"Outros descontáveis: ${fmt(proposta.custo_outros_descontavel)}";"";"";"";"";"";"";"";"";""`);
+  lines.push(['RESUMO', '', '', '', '', '', '', fmt(proposta.total_edital_com_bdi), '', '', '', '',
+    fmt(proposta.total_proposta_com_bdi), fmt(proposta.desconto_efetivo_global_pct),
+    c(`Economia: ${fmt(proposta.economia)}`)].join(';'));
+  lines.push(['', '', c(`BDI edital: ${fmt(proposta.bdi_edital ?? 0)}%`), '',
+    c(`Desconto solicitado: ${fmt(descontoPercentual)}%`)].join(';'));
+  lines.push(['', '', c(`MO preservada: ${fmt(proposta.custo_mo_preservado)}`), '',
+    c(`Outros descontáveis: ${fmt(proposta.custo_outros_descontavel)}`)].join(';'));
+  if (proposta.requer_aceite_mo_estimada) {
+    lines.push(['', '', c(`Atenção: ${proposta.itens_mo_estimada} item(ns) com % de MO estimado por banco.`)].join(';'));
+  }
 
-  // BOM UTF-8 pro Excel abrir acentos corretamente
-  const csv = '﻿' + lines.join('\r\n');
+  const csv = '\uFEFF' + lines.join('\r\n');
   const stamp = new Date().toISOString().slice(0, 10);
   const filename = `proposta_${licitacaoId.slice(0, 8)}_${descontoPercentual.toString().replace('.', '_')}pct_${stamp}.csv`;
-
   return { ok: true, csv, filename };
 }
 
@@ -1544,6 +1360,8 @@ export async function exportPropostaCSV(
 // extração). NÃO deleta nada do MyBase ou do orçamento no Orçafascio web —
 // isso o usuário precisa fazer manualmente (ou via API key, futura feature).
 export async function resetOrcafascio(licitacaoId: string): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };
@@ -1593,6 +1411,8 @@ export async function resetOrcafascio(licitacaoId: string): Promise<ActionResult
 }
 
 export async function resetToDraft(licitacaoId: string): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   // Volta pro estado inicial: status='rascunho' + apaga extracoes/composicoes
   // pra o user poder re-extrair do zero. Útil quando JSON do LLM veio
   // muito errado e precisa começar de novo.
@@ -1638,6 +1458,8 @@ export async function resetToDraft(licitacaoId: string): Promise<ActionResult> {
  * pra 'aguardando_revisao_humana'. Preserva extracoes_ocr + composicoes_extraidas.
  */
 export async function resetToReview(licitacaoId: string): Promise<ActionResult> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: 'Não autenticado.' };

@@ -15,7 +15,7 @@ export function ResetForm() {
       className="mt-6 space-y-4"
     >
       <label className="block">
-        <span className="text-sm font-medium text-zinc-700">Nova senha</span>
+        <span className="text-[12px] font-bold text-zinc-800">Nova senha</span>
         <input
           type="password"
           name="password"
@@ -29,7 +29,7 @@ export function ResetForm() {
         />
       </label>
       <label className="block">
-        <span className="text-sm font-medium text-zinc-700">
+        <span className="text-[12px] font-bold text-zinc-800">
           Confirme a senha
         </span>
         <input

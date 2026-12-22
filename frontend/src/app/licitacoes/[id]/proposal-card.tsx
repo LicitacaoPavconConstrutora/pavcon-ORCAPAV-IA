@@ -2,12 +2,19 @@
 
 import { useState, useTransition } from 'react';
 import { formatBRL } from '@/lib/utils';
-import { cadastrarPropostaOrcafascio, calcularProposta, exportPropostaCSV } from './actions';
+import {
+  abrirNovaRevisao,
+  aprovarProposta,
+  cadastrarPropostaOrcafascio,
+  calcularProposta,
+  exportPropostaCSV,
+  type PropostaResult,
+} from './actions';
 
 interface Props {
   licitacaoId: string;
   status: string;
-  bdiEdital: number;
+  bdiEdital: number | null;
   totalEdital: number;
   orcamentoBaseId: string | null;
   proposta: {
@@ -15,35 +22,28 @@ interface Props {
     valor_proposta_pavcon: number | null;
     orcafascio_proposta_budget_id: string | null;
   };
+  usuario: { id: string; role: string } | null;
+  criadoPor: string | null;
+  revisaoNumero: number;
+  ultimaProposta: {
+    status: string;
+    budget_id: string | null;
+    valor_aplicado: number | null;
+    valor_calculado: number;
+    criado_por: string;
+    criado_em: string;
+    url_final: string | null;
+    motivo_falha: string | null;
+  } | null;
+  revisaoAprovada: {
+    numero: number;
+    aprovada_em: string;
+    valor_proposta: number;
+    hash: string;
+  } | null;
 }
 
-interface CalcResult {
-  bdi_edital: number;
-  desconto_solicitado_pct: number;
-  total_edital_com_bdi: number;
-  total_proposta_com_bdi: number;
-  economia: number;
-  desconto_efetivo_global_pct: number;
-  custo_mo_preservado: number;
-  custo_outros_descontavel: number;
-  itens: Array<{
-    item_codigo: string;
-    descricao: string;
-    fonte: string | null;
-    codigo: string | null;
-    quantidade: number;
-    unidade: string | null;
-    pu_edital_com_bdi: number;
-    total_edital: number;
-    pct_mo: number;
-    pu_proposta_com_bdi: number;
-    total_proposta: number;
-    desconto_efetivo_item_pct: number;
-    metodo_mo: 'exato_propria' | 'estimado_banco' | 'sem_mo';
-    obs: string;
-  }>;
-  alertas: string[];
-}
+const parseNumero = (s: string) => Number(s.replace(/\s/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.'));
 
 export function ProposalCard({
   licitacaoId,
@@ -52,90 +52,121 @@ export function ProposalCard({
   totalEdital,
   orcamentoBaseId,
   proposta,
+  usuario,
+  criadoPor,
+  revisaoNumero,
+  ultimaProposta,
+  revisaoAprovada,
 }: Props) {
   const [descontoStr, setDescontoStr] = useState<string>(
-    proposta.desconto_percentual != null
-      ? proposta.desconto_percentual.toString()
-      : '10',
+    proposta.desconto_percentual != null ? String(proposta.desconto_percentual) : '',
   );
-  // Modo de cálculo: 'desconto' usa % sobre custos NÃO-MO (regra padrão).
-  // 'valor_alvo' permite o orçamentista digitar diretamente o valor final
-  // que quer pra proposta — útil quando o cálculo MO-aware do Pavcon não
-  // bate com o esperado (ex: orçamento base com valor abaixo do real, codes
-  // descontinuados, etc.) e ele quer forçar um número específico.
-  const [modo, setModo] = useState<'desconto' | 'valor_alvo'>('desconto');
-  const [valorAlvoStr, setValorAlvoStr] = useState<string>('');
-  // WORKAROUND do bug Orçafascio: quando true, pula ajustarValor (que
-  // corrompe o budget às vezes). Backend só copia o base. User aplica
-  // desconto manualmente na UI do Orçafascio (30s de cliques) MAS o link
-  // funciona — não dá 500.
-  const [pularAjustar, setPularAjustar] = useState<boolean>(false);
+  const [aceitarMo, setAceitarMo] = useState(false);
+  const [usarOverride, setUsarOverride] = useState(false);
+  const [overrideStr, setOverrideStr] = useState('');
+  const [motivoOverride, setMotivoOverride] = useState('');
+  const [motivoRevisao, setMotivoRevisao] = useState('');
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<CalcResult | null>(null);
+  const [aviso, setAviso] = useState<string | null>(null);
+  const [result, setResult] = useState<PropostaResult | null>(null);
   const [showTable, setShowTable] = useState(false);
-  const [cadastroResult, setCadastroResult] = useState<{
-    budget_id?: string;
+  const [cadastro, setCadastro] = useState<{
     budget_url?: string;
     valor_aplicado?: number;
     warnings?: string[];
   } | null>(null);
 
-  const desconto = Number(descontoStr.replace(',', '.'));
+  const role = usuario?.role ?? '';
+  const isAdmin = role === 'admin';
+  const podeEditar = isAdmin || (role === 'orcamentista' && criadoPor === usuario?.id);
+  const podeAprovar = isAdmin || role === 'aprovador';
+
+  const desconto = parseNumero(descontoStr);
   const descontoValido = Number.isFinite(desconto) && desconto > 0 && desconto < 100;
-  const valorAlvo = Number(valorAlvoStr.replace(/[^\d,\.]/g, '').replace(',', '.'));
-  const valorAlvoValido = Number.isFinite(valorAlvo) && valorAlvo > 0;
+  const override = parseNumero(overrideStr);
+  const overrideValido = !usarOverride ||
+    (Number.isFinite(override) && override > 0 && override <= totalEdital && motivoOverride.trim().length >= 10);
+  const precisaAceite = result?.requer_aceite_mo_estimada === true;
+
+  const propostaVerificada = ultimaProposta?.status === 'verificada' &&
+    ultimaProposta.budget_id === proposta.orcafascio_proposta_budget_id;
+  const fuiEuQueGerei = ultimaProposta?.criado_por === usuario?.id;
 
   function handleCalc() {
     if (!descontoValido) return;
     setError(null);
+    setAviso(null);
     startTransition(async () => {
       const r = await calcularProposta(licitacaoId, desconto);
       if (r.error) {
         setError(r.error);
         setResult(null);
       } else {
-        setResult(r as CalcResult);
+        setResult(r);
+        setAceitarMo(false);
         setShowTable(true);
       }
     });
   }
 
-  function handleCadastrarOrcafascio() {
-    if (modo === 'desconto' && !descontoValido) return;
-    if (modo === 'valor_alvo' && !valorAlvoValido) return;
-    if (!orcamentoBaseId) {
-      setError(
-        'Orçamento base não encontrado no Orçafascio. Cadastre o orçamento base primeiro ou re-rode o Passo 2.',
-      );
-      return;
-    }
-    const alvo = modo === 'valor_alvo' ? valorAlvo : result?.total_proposta_com_bdi;
-    if (
-      !confirm(
-        `Cadastrar proposta no Orçafascio?\n\nIsso vai:\n• COPIAR o orçamento base no Orçafascio\n• Aplicar "ajustar valor" pra bater R$ ${alvo?.toFixed(2) ?? '???'}\n\n${modo === 'valor_alvo' ? 'MODO "Valor alvo direto": você digitou o valor explicitamente — vamos forçar exatamente esse total. Cálculo MO-aware ignorado.\n\n' : ''}OBSERVAÇÃO: o Orçafascio aplica o ajuste de forma LINEAR (proporcional em todos itens, inclusive MO). O total final bate com o valor escolhido, mas a divisão interna por item segue o ajuste linear. Pra auditoria detalhada, use o CSV baixado.\n\nContinuar?`,
-      )
-    ) {
+  function handleCadastrar() {
+    if (!result || !descontoValido || !orcamentoBaseId) return;
+    if (precisaAceite && !aceitarMo) return;
+    if (!overrideValido) return;
+    const alvo = usarOverride ? override : result.total_proposta_com_bdi;
+    if (!confirm(
+      `Gerar a proposta no Orçafascio por ${formatBRL(alvo)}?\n\n` +
+      '• Copia o orçamento base\n• Aplica "Ajustar valor" até esse total\n' +
+      '• Confere se o orçamento abre antes de vincular\n\n' +
+      'O Orçafascio distribui o ajuste de forma linear entre os itens: o total bate, ' +
+      'a divisão item a item segue o ajuste dele. O detalhamento da regra de MO fica no CSV.',
+    )) return;
+    setError(null);
+    setAviso(null);
+    setCadastro(null);
+    startTransition(async () => {
+      const r = await cadastrarPropostaOrcafascio(licitacaoId, desconto, {
+        aceitarMoEstimada: aceitarMo,
+        ...(usarOverride ? { valorOverride: override, motivoOverride: motivoOverride.trim() } : {}),
+      });
+      if (r.error) {
+        setError(
+          r.error +
+          (r.orientacao ? `\n\n${r.orientacao}` : '') +
+          (r.trace_id ? `\n\nCódigo de rastreio: ${r.trace_id}` : ''),
+        );
+      } else {
+        setCadastro({ budget_url: r.budget_url, valor_aplicado: r.valor_aplicado, warnings: r.warnings });
+      }
+    });
+  }
+
+  function handleAprovar() {
+    if (!confirm(
+      'Aprovar esta proposta?\n\nA revisão fica congelada (snapshot com hash) e os itens ' +
+      'ficam travados. Para mudar depois será preciso abrir uma nova revisão com motivo.',
+    )) return;
+    setError(null);
+    startTransition(async () => {
+      const r = await aprovarProposta(licitacaoId);
+      if (r.error) setError(r.error);
+      else setAviso('Proposta aprovada.');
+    });
+  }
+
+  function handleNovaRevisao() {
+    if (motivoRevisao.trim().length < 10) {
+      setError('Explique o motivo da nova revisão (mínimo 10 caracteres).');
       return;
     }
     setError(null);
-    setCadastroResult(null);
     startTransition(async () => {
-      const r = await cadastrarPropostaOrcafascio(
-        licitacaoId,
-        descontoValido ? desconto : 1, // desconto é obrigatório no backend mesmo quando temos valor alvo
-        modo === 'valor_alvo' ? valorAlvo : undefined,
-        pularAjustar,
-      );
-      if (r.error) {
-        setError(r.error);
-      } else {
-        setCadastroResult({
-          budget_id: r.budget_id,
-          budget_url: r.budget_url,
-          valor_aplicado: r.valor_aplicado,
-          warnings: r.warnings,
-        });
+      const r = await abrirNovaRevisao(licitacaoId, motivoRevisao);
+      if (r.error) setError(r.error);
+      else {
+        setMotivoRevisao('');
+        setAviso('Nova revisão aberta. A aprovação anterior continua guardada no histórico.');
       }
     });
   }
@@ -145,12 +176,8 @@ export function ProposalCard({
     setError(null);
     startTransition(async () => {
       const r = await exportPropostaCSV(licitacaoId, desconto);
-      if (r.error) {
-        setError(r.error);
-        return;
-      }
-      if (!r.csv || !r.filename) {
-        setError('CSV vazio.');
+      if (r.error || !r.csv || !r.filename) {
+        setError(r.error ?? 'CSV vazio.');
         return;
       }
       const blob = new Blob([r.csv], { type: 'text/csv;charset=utf-8' });
@@ -167,305 +194,266 @@ export function ProposalCard({
 
   if (status !== 'fase1_concluida' && status !== 'finalizado') return null;
 
+  // ---------------------------------------------------------------------------
+  // Proposta aprovada (somente leitura)
+  // ---------------------------------------------------------------------------
+  if (status === 'finalizado') {
+    return (
+      <section className="space-y-3 rounded-lg border border-emerald-300 bg-emerald-50 p-6">
+        <h2 className="text-sm font-semibold text-emerald-900">
+          Proposta aprovada — revisão {revisaoAprovada?.numero ?? revisaoNumero}
+        </h2>
+        <dl className="grid grid-cols-1 gap-3 text-sm md:grid-cols-3">
+          <div>
+            <dt className="text-xs text-emerald-800">Valor da proposta</dt>
+            <dd className="font-semibold text-emerald-950">
+              {formatBRL(revisaoAprovada?.valor_proposta ?? proposta.valor_proposta_pavcon ?? 0)}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-emerald-800">Desconto</dt>
+            <dd className="font-semibold text-emerald-950">
+              {proposta.desconto_percentual != null ? `${proposta.desconto_percentual}%` : '—'}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-emerald-800">Aprovada em</dt>
+            <dd className="font-semibold text-emerald-950">
+              {revisaoAprovada ? new Date(revisaoAprovada.aprovada_em).toLocaleString('pt-BR') : '—'}
+            </dd>
+          </div>
+        </dl>
+        {revisaoAprovada && (
+          <p className="break-all font-mono text-[11px] text-emerald-800">
+            Hash da revisão: {revisaoAprovada.hash}
+          </p>
+        )}
+        {ultimaProposta?.url_final && (
+          <a href={ultimaProposta.url_final} target="_blank" rel="noreferrer"
+            className="inline-block text-xs text-emerald-900 underline">
+            Abrir a proposta no Orçafascio
+          </a>
+        )}
+        {podeEditar && (
+          <div className="space-y-2 border-t border-emerald-200 pt-3">
+            <label className="block text-xs font-medium text-emerald-900" htmlFor="motivo-revisao">
+              Precisa alterar? Abra uma nova revisão (a aprovada fica no histórico)
+            </label>
+            <textarea
+              id="motivo-revisao"
+              value={motivoRevisao}
+              onChange={(e) => setMotivoRevisao(e.target.value)}
+              rows={2}
+              placeholder="Motivo da nova revisão"
+              className="w-full rounded-md border border-emerald-300 bg-white px-2 py-1 text-sm"
+            />
+            <button
+              onClick={handleNovaRevisao}
+              disabled={isPending}
+              className="rounded-md border border-emerald-400 bg-white px-3 py-1.5 text-sm font-medium text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              Abrir nova revisão
+            </button>
+          </div>
+        )}
+        {error && <p className="whitespace-pre-line rounded-md bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+        {aviso && <p className="rounded-md bg-white p-3 text-sm text-emerald-900">{aviso}</p>}
+      </section>
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gerar / aprovar proposta
+  // ---------------------------------------------------------------------------
   return (
     <section className="space-y-4 rounded-lg border border-amber-200 bg-amber-50 p-6">
       <div>
         <h2 className="text-sm font-semibold text-amber-900">
-          📊 Proposta Readequada — Desconto linear (regras de licitação)
+          Proposta readequada — revisão {revisaoNumero}
         </h2>
         <p className="mt-1 text-xs text-amber-800">
-          <strong>Regras aplicadas:</strong> (1) BDI da proposta = BDI do edital
-          ({bdiEdital.toFixed(2)}%, sem alteração). (2) Desconto <strong>não incide
-          sobre mão de obra</strong> — só sobre materiais, equipamentos e outros
-          custos. Pra composições <strong>PRÓPRIAS</strong>, o % de MO é calculado
-          exato dos sub-itens; pra composições de base (SINAPI/SICRO/etc), usado
-          % MO estimado por banco (próxima iteração: buscar decomposição real
-          do Orçafascio).
+          BDI da proposta = BDI do edital. O desconto <strong>não incide sobre a mão de obra</strong>:
+          nas composições próprias com subitens a MO é calculada; nas demais é estimada pela média
+          do banco e você precisa confirmar a estimativa. Valores truncados em 2 casas, item a item.
         </p>
       </div>
 
-      {/* Toggle de modo: desconto vs valor direto */}
-      <div className="flex items-center gap-2 rounded-md border border-amber-200 bg-white p-2">
-        <span className="text-xs font-medium text-zinc-700">Modo:</span>
-        <button
-          onClick={() => setModo('desconto')}
-          disabled={isPending}
-          className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-            modo === 'desconto'
-              ? 'bg-amber-600 text-white'
-              : 'border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50'
-          } disabled:opacity-50`}
-        >
-          % Desconto (regra MO)
-        </button>
-        <button
-          onClick={() => setModo('valor_alvo')}
-          disabled={isPending}
-          className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-            modo === 'valor_alvo'
-              ? 'bg-amber-600 text-white'
-              : 'border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50'
-          } disabled:opacity-50`}
-        >
-          R$ Valor alvo direto
-        </button>
-      </div>
+      {bdiEdital == null && (
+        <p className="rounded-md bg-red-50 p-3 text-sm text-red-800">
+          BDI do edital não informado. Preencha o BDI na revisão da extração antes de calcular.
+        </p>
+      )}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="rounded-md border border-amber-200 bg-white p-3">
-          <p className="text-[11px] uppercase tracking-wide text-zinc-500">
-            Total do edital
-          </p>
+          <p className="text-[11px] uppercase tracking-wide text-zinc-500">Total do edital</p>
           <p className="mt-1 text-lg font-semibold text-zinc-900">
-            {formatBRL(totalEdital)}
+            {formatBRL(result?.total_edital_com_bdi ?? totalEdital)}
           </p>
-          <p className="text-[11px] text-zinc-500">BDI: {bdiEdital.toFixed(2)}%</p>
+          <p className="text-[11px] text-zinc-500">
+            BDI: {bdiEdital != null ? `${bdiEdital.toFixed(2)}%` : 'não informado'}
+          </p>
         </div>
-
-        {modo === 'desconto' ? (
-          <div className="rounded-md border border-amber-200 bg-white p-3">
-            <p className="text-[11px] uppercase tracking-wide text-zinc-500">
-              Desconto pretendido
-            </p>
-            <div className="mt-1 flex items-baseline gap-1">
-              <input
-                type="number"
-                min="0.01"
-                max="99.99"
-                step="0.01"
-                value={descontoStr}
-                onChange={(e) => setDescontoStr(e.target.value)}
-                disabled={isPending}
-                className="w-20 rounded border border-zinc-300 px-2 py-1 text-lg font-semibold text-zinc-900 focus:border-amber-500 focus:outline-none disabled:opacity-50"
-              />
-              <span className="text-lg font-semibold text-zinc-900">%</span>
-            </div>
-            <p className="text-[11px] text-zinc-500">
-              Só incide sobre custos NÃO-MO
-            </p>
+        <div className="rounded-md border border-amber-200 bg-white p-3">
+          <label className="text-[11px] uppercase tracking-wide text-zinc-500" htmlFor="desconto">
+            Desconto pretendido
+          </label>
+          <div className="mt-1 flex items-baseline gap-1">
+            <input
+              id="desconto"
+              type="text"
+              inputMode="decimal"
+              value={descontoStr}
+              onChange={(e) => { setDescontoStr(e.target.value); setResult(null); }}
+              disabled={isPending || !podeEditar}
+              placeholder="ex.: 10"
+              className="w-24 rounded border border-zinc-300 px-2 py-1 text-lg font-semibold text-zinc-900 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+            />
+            <span className="text-lg font-semibold text-zinc-900">%</span>
           </div>
-        ) : (
-          <div className="rounded-md border border-amber-200 bg-amber-100 p-3">
-            <p className="text-[11px] uppercase tracking-wide text-amber-900">
-              Valor alvo da proposta
-            </p>
-            <div className="mt-1 flex items-baseline gap-1">
-              <span className="text-lg font-semibold text-amber-900">R$</span>
-              <input
-                type="text"
-                inputMode="decimal"
-                placeholder="0,00"
-                value={valorAlvoStr}
-                onChange={(e) => setValorAlvoStr(e.target.value)}
-                disabled={isPending}
-                className="w-32 rounded border border-amber-400 px-2 py-1 text-lg font-semibold text-amber-900 focus:border-amber-600 focus:outline-none disabled:opacity-50"
-              />
-            </div>
-            <p className="text-[11px] text-amber-900">
-              Ignora MO — força total exato
-            </p>
-          </div>
-        )}
-
+          <p className="text-[11px] text-zinc-500">Só sobre custos que não são mão de obra</p>
+        </div>
         <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3">
-          <p className="text-[11px] uppercase tracking-wide text-emerald-700">
-            Total da proposta
-          </p>
+          <p className="text-[11px] uppercase tracking-wide text-emerald-700">Total da proposta</p>
           <p className="mt-1 text-lg font-semibold text-emerald-900">
-            {modo === 'valor_alvo' && valorAlvoValido
-              ? formatBRL(valorAlvo)
-              : result
-                ? formatBRL(result.total_proposta_com_bdi)
-                : '—'}
+            {result ? formatBRL(result.total_proposta_com_bdi) : '—'}
           </p>
-          {modo === 'desconto' && result && (
+          {result && (
             <p className="text-[11px] text-emerald-700">
               Economia: {formatBRL(result.economia)} ({result.desconto_efetivo_global_pct.toFixed(2)}% efetivo)
             </p>
           )}
-          {modo === 'valor_alvo' && valorAlvoValido && (
-            <p className="text-[11px] text-emerald-700">
-              Economia vs edital: {formatBRL(totalEdital - valorAlvo)} ({((1 - valorAlvo / totalEdital) * 100).toFixed(2)}%)
-            </p>
-          )}
         </div>
       </div>
 
-      {error && (
-        <div className="rounded-md bg-red-50 p-3 text-sm text-red-800">{error}</div>
+      {precisaAceite && (
+        <label className="flex cursor-pointer items-start gap-2 rounded-md border border-amber-300 bg-white p-3 text-xs">
+          <input
+            type="checkbox"
+            checked={aceitarMo}
+            onChange={(e) => setAceitarMo(e.target.checked)}
+            disabled={isPending}
+            className="mt-0.5 h-4 w-4"
+          />
+          <span className="text-amber-900">
+            <strong>{result?.itens_mo_estimada} item(ns)</strong> não têm decomposição e usam % de mão de
+            obra estimado pela média do banco. Confirmo que revisei e aceito essa estimativa para esta proposta.
+          </span>
+        </label>
       )}
 
-      {/* Checkbox do workaround */}
-      <label className={`flex items-start gap-2 rounded-md border p-3 text-xs cursor-pointer transition ${
-        pularAjustar
-          ? 'border-emerald-300 bg-emerald-50'
-          : 'border-amber-300 bg-amber-50 hover:bg-amber-100'
-      }`}>
-        <input
-          type="checkbox"
-          checked={pularAjustar}
-          onChange={(e) => setPularAjustar(e.target.checked)}
-          disabled={isPending}
-          className="mt-0.5 h-4 w-4 cursor-pointer accent-emerald-600"
-        />
-        <div>
-          <p className={`font-semibold ${pularAjustar ? 'text-emerald-900' : 'text-amber-900'}`}>
-            🛡 Modo seguro — não chamar ajustarValor (recomendado se está dando 500)
-          </p>
-          <p className={`mt-0.5 ${pularAjustar ? 'text-emerald-800' : 'text-amber-800'}`}>
-            {pularAjustar
-              ? '✓ Backend só vai COPIAR o base. Você aplica o desconto manualmente no Orçafascio em "Editar → Ajustar valor". ~30s a mais, mas SEM o bug do 500.'
-              : 'Marque se o link da proposta está dando erro 500 no Orçafascio (bug intermitente do servidor deles).'}
-          </p>
+      {isAdmin && result && (
+        <div className="ds-card space-y-2 p-3 text-xs">
+          <label className="flex items-center gap-2 font-medium text-zinc-800">
+            <input type="checkbox" checked={usarOverride} onChange={(e) => setUsarOverride(e.target.checked)} />
+            Usar um valor diferente do calculado (somente administrador, fica registrado)
+          </label>
+          {usarOverride && (
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+              <input
+                type="text"
+                inputMode="decimal"
+                value={overrideStr}
+                onChange={(e) => setOverrideStr(e.target.value)}
+                placeholder="Valor final (R$)"
+                className="rounded border border-zinc-300 px-2 py-1"
+              />
+              <input
+                type="text"
+                value={motivoOverride}
+                onChange={(e) => setMotivoOverride(e.target.value)}
+                placeholder="Motivo (mín. 10 caracteres)"
+                className="rounded border border-zinc-300 px-2 py-1 md:col-span-2"
+              />
+              {!overrideValido && (
+                <p className="text-red-700 md:col-span-3">
+                  Valor deve ser maior que zero e no máximo {formatBRL(totalEdital)}, com motivo.
+                </p>
+              )}
+            </div>
+          )}
         </div>
-      </label>
+      )}
+
+      {error && <div className="whitespace-pre-line rounded-md bg-red-50 p-3 text-sm text-red-800">{error}</div>}
+      {aviso && <div className="rounded-md bg-emerald-50 p-3 text-sm text-emerald-900">{aviso}</div>}
 
       <div className="flex flex-wrap items-center gap-2">
-        {modo === 'desconto' && (
-          <>
-            <button
-              onClick={handleCalc}
-              disabled={isPending || !descontoValido}
-              className="rounded-md bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-            >
-              {isPending ? 'Calculando…' : '🧮 Calcular proposta'}
-            </button>
-            <button
-              onClick={handleExportCsv}
-              disabled={isPending || !result}
-              className="rounded-md border border-amber-300 bg-white px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
-              title="Baixa o detalhamento item a item em CSV (abre no Excel/Google Sheets)"
-            >
-              📥 Baixar CSV
-            </button>
-          </>
-        )}
         <button
-          onClick={handleCadastrarOrcafascio}
-          disabled={
-            isPending ||
-            !orcamentoBaseId ||
-            (modo === 'desconto' && !result) ||
-            (modo === 'valor_alvo' && !valorAlvoValido)
-          }
-          className="rounded-md bg-purple-600 px-3 py-2 text-sm font-medium text-white hover:bg-purple-700 disabled:opacity-50"
-          title={
-            !orcamentoBaseId
-              ? 'Orçamento base não encontrado — recadastre o Passo 2 primeiro'
-              : modo === 'valor_alvo'
-                ? 'Cadastra proposta com valor exato digitado (ignora cálculo MO)'
-                : 'Copia o orçamento base + aplica "ajustar valor" (linear)'
-          }
+          onClick={handleCalc}
+          disabled={isPending || !descontoValido || bdiEdital == null}
+          className="ds-btn ds-btn-p"
         >
-          {pularAjustar ? '🛡 Cadastrar (modo seguro — sem ajustar)' : '🚀 Cadastrar no Orçafascio'}
+          {isPending ? 'Processando…' : 'Calcular proposta'}
         </button>
+        <button
+          onClick={handleExportCsv}
+          disabled={isPending || !result}
+          className="rounded-md border border-amber-300 bg-white px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+        >
+          Baixar CSV
+        </button>
+        {podeEditar && (
+          <button
+            onClick={handleCadastrar}
+            disabled={isPending || !result || !orcamentoBaseId || (precisaAceite && !aceitarMo) || !overrideValido}
+            title={!orcamentoBaseId ? 'Cadastre o orçamento base primeiro' : undefined}
+            className="ds-btn ds-btn-p"
+          >
+            Gerar proposta no Orçafascio
+          </button>
+        )}
       </div>
 
-      {cadastroResult && (
+      {(cadastro || ultimaProposta) && (
         <div className="space-y-2 rounded-md border border-purple-300 bg-purple-50 p-4 text-sm">
-          {/* Detecta se o link tá com problema de abertura no Orçafascio */}
-          {(() => {
-            const warnings = cadastroResult.warnings ?? [];
-            const linkProblematico = warnings.some((w) =>
-              /retornou erros|UI=\d{3}|fantasma|corrompido|race condition|500/i.test(w)
-            );
-            if (linkProblematico) {
-              return (
-                <>
-                  <p className="font-semibold text-red-900">
-                    ⚠ Proposta criada MAS link pode estar com erro 500 do Orçafascio
-                  </p>
-                  <p className="text-xs text-red-800">
-                    O budget foi gerado no servidor deles (vimos pelo log da API), mas a UI
-                    do Orçafascio retornou 500 ao tentar abrir. É bug do servidor deles,
-                    intermitente.
-                  </p>
-                </>
-              );
-            }
-            return (
-              <p className="font-semibold text-purple-900">
-                ✅ Proposta cadastrada no Orçafascio!
-              </p>
-            );
-          })()}
-          {cadastroResult.budget_url && (
+          {cadastro ? (
+            <p className="font-semibold text-purple-900">Proposta criada e conferida no Orçafascio.</p>
+          ) : ultimaProposta?.status === 'verificada' ? (
+            <p className="font-semibold text-purple-900">Última proposta: conferida no Orçafascio.</p>
+          ) : ultimaProposta?.status === 'falhou' ? (
+            <p className="font-semibold text-red-900">
+              Última tentativa falhou: {ultimaProposta.motivo_falha ?? 'sem detalhe'}
+              {ultimaProposta.budget_id && (
+                <> — apague a cópia {ultimaProposta.budget_id} no Orçafascio antes de tentar de novo.</>
+              )}
+            </p>
+          ) : (
+            <p className="font-semibold text-amber-900">Última tentativa ainda em andamento ou interrompida.</p>
+          )}
+          {(cadastro?.budget_url ?? (ultimaProposta?.status === 'verificada' ? ultimaProposta.url_final : null)) && (
             <a
-              href={cadastroResult.budget_url}
+              href={(cadastro?.budget_url ?? ultimaProposta?.url_final) as string}
               target="_blank"
               rel="noreferrer"
               className="block rounded-md bg-white px-3 py-2 text-xs text-purple-800 underline hover:bg-purple-100"
             >
-              {cadastroResult.budget_url}
+              Abrir a proposta no Orçafascio
             </a>
           )}
-          {cadastroResult.valor_aplicado != null && (
+          {(cadastro?.valor_aplicado ?? ultimaProposta?.valor_aplicado) != null && (
             <p className="text-xs text-purple-800">
-              Valor aplicado: <strong>{formatBRL(cadastroResult.valor_aplicado)}</strong>
+              Valor aplicado: <strong>{formatBRL((cadastro?.valor_aplicado ?? ultimaProposta?.valor_aplicado) as number)}</strong>
             </p>
           )}
-
-          {/* Se tem link problemático, mostra botão de retry */}
-          {(cadastroResult.warnings ?? []).some((w) => /retornou erros|UI=\d{3}|fantasma|corrompido|500/i.test(w)) && (
-            <div className="rounded-md border border-red-200 bg-red-50 p-3 text-xs">
-              <p className="font-medium text-red-900">Como resolver:</p>
-              <ol className="mt-1 ml-4 list-decimal space-y-0.5 text-red-800">
-                <li>
-                  <strong>Tenta abrir o link você</strong> — às vezes funciona depois de uns segundos
-                  (bug intermitente do Orçafascio).
-                </li>
-                <li>
-                  Se não abrir, apague o orçamento{' '}
-                  <code className="rounded bg-white px-1 text-[10px]">
-                    {cadastroResult.budget_id?.slice(0, 12)}…
-                  </code>{' '}
-                  manualmente no Orçafascio (vai na lixeira).
-                </li>
-                <li>
-                  Volta aqui e clica <strong>"🔄 Limpar e refazer"</strong> abaixo —
-                  novo budget vai ser criado.
-                </li>
-                <li>
-                  Se persistir após 2-3 tentativas, tenta usar{' '}
-                  <strong>R$ Valor alvo direto</strong> com valor arredondado (ex:{' '}
-                  <code className="rounded bg-white px-1 text-[10px]">360000</code>) — o
-                  bug parece pior com decimais.
-                </li>
-              </ol>
-              <button
-                onClick={() => {
-                  if (confirm(
-                    'Limpar o budget_id desta proposta no nosso sistema?\n\n' +
-                    'IMPORTANTE: você precisa apagar manualmente o orçamento no Orçafascio antes — senão fica orçamento órfão.\n\nContinuar?'
-                  )) {
-                    // limpa local — vai trigger re-render e habilitar "Cadastrar" de novo
-                    setCadastroResult(null);
-                  }
-                }}
-                className="mt-2 rounded-md bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
-              >
-                🔄 Limpar e refazer
-              </button>
-            </div>
+          {propostaVerificada && podeAprovar && !fuiEuQueGerei && (
+            <button
+              onClick={handleAprovar}
+              disabled={isPending}
+              className="ds-btn ds-btn-p"
+            >
+              Aprovar proposta
+            </button>
           )}
-
-          <p className="rounded bg-amber-50 p-2 text-[11px] text-amber-900">
-            ⚠ Atenção: o Orçafascio aplicou o ajuste de forma <strong>linear</strong> em
-            todos os itens. O <strong>total bate</strong> com nosso cálculo MO-aware,
-            mas a divisão interna por item segue o ajuste deles. Pra a auditoria
-            detalhada da regra de MO, use o CSV baixado.
-          </p>
-          {cadastroResult.warnings && cadastroResult.warnings.length > 0 && (
-            <details className="mt-1 rounded bg-amber-50 p-2 text-[11px] text-amber-900">
-              <summary className="cursor-pointer">
-                {cadastroResult.warnings.length} aviso(s)
-              </summary>
-              <ul className="mt-1 list-disc pl-4">
-                {cadastroResult.warnings.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-            </details>
+          {propostaVerificada && fuiEuQueGerei && (
+            <p className="text-xs text-purple-800">
+              A aprovação precisa ser feita por outro usuário (administrador ou aprovador).
+            </p>
+          )}
+          {cadastro?.warnings && cadastro.warnings.length > 0 && (
+            <ul className="list-disc pl-4 text-[11px] text-amber-900">
+              {cadastro.warnings.map((w, i) => <li key={i}>{w}</li>)}
+            </ul>
           )}
         </div>
       )}
@@ -474,47 +462,32 @@ export function ProposalCard({
         <div className="space-y-3 rounded-md border border-amber-200 bg-white p-4 text-sm">
           <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs md:grid-cols-4">
             <div>
-              <div className="text-zinc-500">Custo MO preservado</div>
-              <div className="font-medium text-zinc-900">
-                {formatBRL(result.custo_mo_preservado)}
-              </div>
+              <div className="text-zinc-500">MO preservada (c/ BDI)</div>
+              <div className="font-medium text-zinc-900">{formatBRL(result.custo_mo_preservado)}</div>
             </div>
             <div>
-              <div className="text-zinc-500">Custo descontável</div>
-              <div className="font-medium text-zinc-900">
-                {formatBRL(result.custo_outros_descontavel)}
-              </div>
+              <div className="text-zinc-500">Parcela descontável (c/ BDI)</div>
+              <div className="font-medium text-zinc-900">{formatBRL(result.custo_outros_descontavel)}</div>
             </div>
             <div>
               <div className="text-zinc-500">Desconto solicitado</div>
-              <div className="font-medium text-zinc-900">
-                {result.desconto_solicitado_pct.toFixed(2)}%
-              </div>
+              <div className="font-medium text-zinc-900">{result.desconto_solicitado_pct.toFixed(2)}%</div>
             </div>
             <div>
               <div className="text-zinc-500">Desconto efetivo (global)</div>
-              <div className="font-medium text-emerald-700">
-                {result.desconto_efetivo_global_pct.toFixed(2)}%
-              </div>
+              <div className="font-medium text-emerald-700">{result.desconto_efetivo_global_pct.toFixed(2)}%</div>
             </div>
           </div>
 
           {result.alertas.length > 0 && (
-            <details className="rounded bg-amber-50 p-2 text-xs text-amber-900">
-              <summary className="cursor-pointer font-medium">
-                ⚠ {result.alertas.length} alerta(s) sobre precisão
-              </summary>
-              <ul className="mt-2 list-disc pl-4">
-                {result.alertas.map((a, i) => (
-                  <li key={i}>{a}</li>
-                ))}
-              </ul>
-            </details>
+            <ul className="list-disc rounded bg-amber-50 p-2 pl-6 text-xs text-amber-900">
+              {result.alertas.map((a, i) => <li key={i}>{a}</li>)}
+            </ul>
           )}
 
           <details open={showTable} onToggle={(e) => setShowTable((e.target as HTMLDetailsElement).open)}>
             <summary className="cursor-pointer text-xs font-medium text-zinc-700">
-              📋 Detalhamento item a item ({result.itens.length} itens)
+              Detalhamento item a item ({result.itens.length} itens)
             </summary>
             <div className="mt-3 overflow-x-auto">
               <table className="min-w-full text-[11px]">
@@ -524,21 +497,19 @@ export function ProposalCard({
                     <th className="px-2 py-1.5 font-medium">Descrição</th>
                     <th className="px-2 py-1.5 font-medium">Fonte</th>
                     <th className="px-2 py-1.5 text-right font-medium">Qtd</th>
-                    <th className="px-2 py-1.5 text-right font-medium">PU Edital</th>
-                    <th className="px-2 py-1.5 text-right font-medium">Total Edital</th>
+                    <th className="px-2 py-1.5 text-right font-medium">PU edital</th>
+                    <th className="px-2 py-1.5 text-right font-medium">Total edital</th>
                     <th className="px-2 py-1.5 text-right font-medium">% MO</th>
-                    <th className="px-2 py-1.5 text-right font-medium">PU Proposta</th>
-                    <th className="px-2 py-1.5 text-right font-medium">Total Proposta</th>
+                    <th className="px-2 py-1.5 text-right font-medium">PU proposta</th>
+                    <th className="px-2 py-1.5 text-right font-medium">Total proposta</th>
                     <th className="px-2 py-1.5 text-right font-medium">Desc. ef.</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100">
-                  {result.itens.map((it) => (
-                    <tr key={it.item_codigo}>
+                  {result.itens.map((it, i) => (
+                    <tr key={it.id ?? `${it.item_codigo}-${i}`}>
                       <td className="px-2 py-1 font-mono text-zinc-700">{it.item_codigo}</td>
-                      <td className="px-2 py-1 max-w-xs truncate text-zinc-800" title={it.descricao}>
-                        {it.descricao}
-                      </td>
+                      <td className="max-w-xs truncate px-2 py-1 text-zinc-800" title={it.descricao ?? ''}>{it.descricao}</td>
                       <td className="px-2 py-1">
                         <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
                           it.metodo_mo === 'exato_propria'
@@ -546,11 +517,11 @@ export function ProposalCard({
                             : it.metodo_mo === 'estimado_banco'
                               ? 'bg-amber-100 text-amber-800'
                               : 'bg-zinc-100 text-zinc-700'
-                        }`}>
+                        }`} title={it.obs}>
                           {it.fonte ?? '—'}
                         </span>
                       </td>
-                      <td className="px-2 py-1 text-right">{it.quantidade.toFixed(2)}</td>
+                      <td className="px-2 py-1 text-right">{it.quantidade.toLocaleString('pt-BR', { maximumFractionDigits: 4 })}</td>
                       <td className="px-2 py-1 text-right">{formatBRL(it.pu_edital_com_bdi)}</td>
                       <td className="px-2 py-1 text-right">{formatBRL(it.total_edital)}</td>
                       <td className="px-2 py-1 text-right text-zinc-600">{it.pct_mo.toFixed(1)}%</td>
@@ -564,15 +535,14 @@ export function ProposalCard({
                   <tr>
                     <td className="px-2 py-1.5" colSpan={5}>TOTAL</td>
                     <td className="px-2 py-1.5 text-right">{formatBRL(result.total_edital_com_bdi)}</td>
-                    <td className="px-2 py-1.5"></td>
-                    <td className="px-2 py-1.5"></td>
+                    <td className="px-2 py-1.5" colSpan={2}></td>
                     <td className="px-2 py-1.5 text-right text-emerald-700">{formatBRL(result.total_proposta_com_bdi)}</td>
                     <td className="px-2 py-1.5 text-right text-emerald-700">{result.desconto_efetivo_global_pct.toFixed(2)}%</td>
                   </tr>
                 </tfoot>
               </table>
               <p className="mt-2 text-[10px] text-zinc-500">
-                Legenda fonte: <span className="rounded bg-emerald-100 px-1 text-emerald-800">PROPRIA</span> = % MO exato; <span className="rounded bg-amber-100 px-1 text-amber-800">SINAPI/SICRO/etc</span> = % MO estimado por banco.
+                Fonte em verde = MO calculada pelos subitens; em amarelo = MO estimada pela média do banco.
               </p>
             </div>
           </details>

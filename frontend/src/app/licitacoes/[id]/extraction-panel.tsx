@@ -25,6 +25,95 @@ interface ArquivoLink {
   downloadUrl: string | null;
 }
 
+export interface ProgressoExtracao {
+  fase?: string;
+  blocos_total?: number;
+  blocos_concluidos?: number;
+  blocos_com_falha?: number;
+  blocos_pendentes?: number;
+}
+
+export interface ValidacaoExtracao {
+  incompleta: boolean;
+  motivos: string[];
+  total_servicos: number;
+  total_edital_com_bdi: number | null;
+  diferenca_total: number | null;
+  grupos_divergentes: Array<{
+    item_codigo: string;
+    descricao: string;
+    total_planilha: number;
+    soma_itens: number;
+    diferenca: number;
+  }>;
+  servicos_sem_preco: string[];
+  proprias_sem_detalhe: string[];
+}
+
+const brl = (v: number | null | undefined) =>
+  v == null ? '—' : v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+
+function ConferenciaExtracao({ v }: { v: ValidacaoExtracao }) {
+  if (!v.incompleta) {
+    return (
+      <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">
+        <p className="font-medium">Conferência automática: números fecham.</p>
+        <p className="mt-1 text-xs">
+          Soma dos serviços {brl(v.total_servicos)}
+          {v.total_edital_com_bdi != null && <> · total geral do edital {brl(v.total_edital_com_bdi)}</>}
+          {' '}· grupos conferidos com os subtotais da planilha.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert">
+      <p className="font-semibold">Extração INCOMPLETA — não avance sem conferir.</p>
+      <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs">
+        {v.motivos.map((m, i) => <li key={i}>{m}</li>)}
+      </ul>
+      <p className="mt-2 text-xs">
+        Soma extraída {brl(v.total_servicos)}
+        {v.total_edital_com_bdi != null && <> · total do edital {brl(v.total_edital_com_bdi)}</>}
+        {v.diferenca_total != null && <> · diferença {brl(v.diferenca_total)}</>}
+      </p>
+      {v.grupos_divergentes.length > 0 && (
+        <details className="mt-2 text-xs">
+          <summary className="cursor-pointer font-medium">
+            Grupos com diferença ({v.grupos_divergentes.length})
+          </summary>
+          <table className="mt-1 w-full text-left">
+            <thead>
+              <tr className="text-red-700">
+                <th className="pr-2">Item</th>
+                <th className="pr-2">Descrição</th>
+                <th className="pr-2 text-right">Planilha</th>
+                <th className="pr-2 text-right">Extraído</th>
+                <th className="text-right">Falta</th>
+              </tr>
+            </thead>
+            <tbody>
+              {v.grupos_divergentes.slice(0, 30).map((g) => (
+                <tr key={g.item_codigo}>
+                  <td className="pr-2 font-mono">{g.item_codigo}</td>
+                  <td className="max-w-[16rem] truncate pr-2">{g.descricao}</td>
+                  <td className="pr-2 text-right">{brl(g.total_planilha)}</td>
+                  <td className="pr-2 text-right">{brl(g.soma_itens)}</td>
+                  <td className="text-right">{brl(g.diferenca)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
+      <p className="mt-2 text-xs">
+        Corrija as linhas faltantes na revisão abaixo ou extraia de novo. Os itens
+        já extraídos estão salvos.
+      </p>
+    </div>
+  );
+}
+
 interface ExtractionSummary {
   id: string;
   status: string;
@@ -37,6 +126,8 @@ interface ExtractionSummary {
   custo_usd: number | null;
   duracao_ms: number | null;
   erro_detalhe: string | null;
+  progresso: ProgressoExtracao | null;
+  validacao: ValidacaoExtracao | null;
   json: { cabecalho: Record<string, unknown>; itens: ExtractedItem[] } | null;
   ja_revisada: boolean;
 }
@@ -377,7 +468,7 @@ export function ExtractionPanel({
   }
 
   return (
-    <section className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6">
+    <section className="ds-card space-y-4 p-6">
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-semibold text-zinc-900">Extração do orçamento</h2>
         {ultimaExtracao && (
@@ -452,7 +543,7 @@ export function ExtractionPanel({
               <button
                 onClick={handleClassificar}
                 disabled={isPending || cortando}
-                className="shrink-0 rounded-md bg-pavcon-navy px-4 py-2 text-xs font-semibold text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                className="ds-btn ds-btn-p ds-btn-sm shrink-0"
               >
                 {isPending && !cortando ? 'Analisando…' : 'Analisar páginas'}
               </button>
@@ -613,24 +704,55 @@ export function ExtractionPanel({
       {isExtracting && (
         <div className="rounded-md bg-amber-50 p-4 text-sm text-amber-900">
           <p className="font-medium">Extração em andamento…</p>
-          <p className="mt-1 text-xs">
-            Pode levar 1–3 minutos pra editais grandes. A página vai recarregar
-            sozinha quando terminar.
-          </p>
+          {ultimaExtracao?.progresso?.blocos_total ? (
+            <>
+              <p className="mt-1 text-xs">
+                {ultimaExtracao.progresso.fase === 'consolidando'
+                  ? 'Juntando os blocos e conferindo os totais…'
+                  : `Blocos de páginas lidos: ${ultimaExtracao.progresso.blocos_concluidos ?? 0} de ${ultimaExtracao.progresso.blocos_total}`}
+                {(ultimaExtracao.progresso.blocos_com_falha ?? 0) > 0 &&
+                  ` · ${ultimaExtracao.progresso.blocos_com_falha} com falha`}
+              </p>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded bg-amber-200">
+                <div
+                  className="h-full bg-amber-600 transition-all"
+                  style={{
+                    width: `${Math.round(
+                      ((ultimaExtracao.progresso.blocos_concluidos ?? 0) /
+                        ultimaExtracao.progresso.blocos_total) * 100,
+                    )}%`,
+                  }}
+                />
+              </div>
+            </>
+          ) : (
+            <p className="mt-1 text-xs">
+              O PDF é lido em blocos de páginas. A página atualiza sozinha.
+            </p>
+          )}
         </div>
       )}
 
       {isError && (
         <div className="space-y-2">
           <p className="text-sm text-red-800">A extração falhou.</p>
+          {ultimaExtracao?.status === 'falha' && ultimaExtracao.erro_detalhe && (
+            <p className="whitespace-pre-wrap rounded bg-red-50 p-2 text-xs text-red-900">
+              {ultimaExtracao.erro_detalhe.slice(0, 800)}
+            </p>
+          )}
           <button
             onClick={handleReset}
             disabled={isPending}
-            className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-50"
+            className="ds-btn ds-btn-s"
           >
             Voltar pra rascunho
           </button>
         </div>
+      )}
+
+      {ultimaExtracao?.validacao && (ultimaExtracao.status === 'sucesso' || ultimaExtracao.status === 'revisada_humano') && !isExtracting && (
+        <ConferenciaExtracao v={ultimaExtracao.validacao} />
       )}
 
       {isReviewable && ultimaExtracao?.json && (
@@ -660,7 +782,7 @@ export function ExtractionPanel({
           <button
             onClick={handleCadastrar}
             disabled={isPending}
-            className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            className="ds-btn ds-btn-p"
           >
             {isPending ? 'Cadastrando…' : 'Cadastrar composições próprias'}
           </button>
@@ -734,14 +856,14 @@ export function ExtractionPanel({
               <button
                 onClick={handleCadastrarOrcamentoCompleto}
                 disabled={isPending}
-                className="rounded-md bg-purple-600 px-4 py-2 text-sm font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+                className="ds-btn ds-btn-p"
               >
                 {isPending ? 'Cadastrando…' : '🚀 Cadastrar tudo no Orçafascio'}
               </button>
               <button
                 onClick={handleResetOrcafascio}
                 disabled={isPending}
-                className="rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                className="ds-btn ds-btn-s ds-btn-sm"
                 title="Limpa IDs MyBase + sessão web + volta status pra criando_composicoes_edital (Passo 1)"
               >
                 ↺ Resetar Orçafascio
@@ -819,7 +941,7 @@ export function ExtractionPanel({
             <button
               onClick={handleResetOrcafascio}
               disabled={isPending}
-              className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              className="ds-btn ds-btn-s ds-btn-sm"
               title="Refaz Passo 1 + 2 do zero"
             >
               {isPending ? 'Resetando…' : '↺ Resetar Orçafascio'}

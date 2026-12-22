@@ -107,7 +107,7 @@ export function ExtractionEditor({
           {!editMode ? (
             <button
               onClick={() => setEditMode(true)}
-              className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+              className="ds-btn ds-btn-s ds-btn-sm"
             >
               Editar
             </button>
@@ -118,14 +118,14 @@ export function ExtractionEditor({
                   setJson(structuredClone(jsonInicial));
                   setEditMode(false);
                 }}
-                className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                className="ds-btn ds-btn-s ds-btn-sm"
               >
                 Cancelar
               </button>
               <button
                 onClick={handleSave}
                 disabled={isPending}
-                className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                className="ds-btn ds-btn-p ds-btn-sm"
               >
                 {isPending ? 'Salvando…' : 'Salvar revisão'}
               </button>
@@ -135,7 +135,7 @@ export function ExtractionEditor({
             onClick={handleApprove}
             disabled={isPending}
             title="Aprova a extração e já dispara o cadastro completo no Orçafascio (Passo 1+2), sem precisar clicar de novo"
-            className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            className="ds-btn ds-btn-p ds-btn-sm"
           >
             {isPending ? 'Aprovando e cadastrando…' : 'Aprovar e cadastrar no Orçafascio'}
           </button>

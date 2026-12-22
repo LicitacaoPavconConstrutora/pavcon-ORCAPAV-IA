@@ -91,3 +91,24 @@ export async function deleteUser(formData: FormData) {
   revalidatePath('/dashboard/usuarios');
   redirect('/dashboard/usuarios?deleted=1');
 }
+
+const PAPEIS_VALIDOS = ['admin', 'orcamentista', 'aprovador', 'visualizador'];
+
+// Altera papel/ativo de um usuário. O banco (policy de profiles) só deixa o
+// admin fazer isso; aqui ainda checamos para dar mensagem clara.
+export async function updateUserRole(
+  userId: string,
+  role: string,
+  ativo: boolean,
+): Promise<{ ok?: boolean; error?: string }> {
+  const me = await requireAdmin();
+  if (!PAPEIS_VALIDOS.includes(role)) return { error: 'Papel inválido.' };
+  if (userId === me.id && (role !== 'admin' || !ativo)) {
+    return { error: 'Você não pode remover o próprio acesso de administrador.' };
+  }
+  const admin = createAdminClient(me.id);
+  const { error } = await admin.from('profiles').update({ role, ativo }).eq('id', userId);
+  if (error) return { error: error.message };
+  revalidatePath('/dashboard/usuarios');
+  return { ok: true };
+}

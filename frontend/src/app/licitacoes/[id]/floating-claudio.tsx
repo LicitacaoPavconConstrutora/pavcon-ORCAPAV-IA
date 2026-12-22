@@ -663,7 +663,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                           <button
                             onClick={() => handleAutoFix(d)}
                             disabled={isPending}
-                            className="rounded bg-pavcon-navy px-2 py-1 text-[10px] font-medium text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                            className="ds-btn ds-btn-p ds-btn-sm"
                             title={autofix.descricao}
                           >
                             {autofix.label}
@@ -674,7 +674,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                           <button
                             onClick={() => setFormAberto((prev) => ({ ...prev, [d.id]: !prev[d.id] }))}
                             disabled={isPending}
-                            className="rounded bg-pavcon-navy px-2 py-1 text-[10px] font-medium text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                            className="ds-btn ds-btn-p ds-btn-sm"
                           >
                             {formAberto[d.id] ? '✕ Fechar' : d.acao_acionavel.label}
                           </button>
@@ -683,7 +683,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                           <button
                             onClick={() => handleForcarTotal(d)}
                             disabled={isPending}
-                            className="rounded bg-pavcon-navy px-2 py-1 text-[10px] font-medium text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                            className="ds-btn ds-btn-p ds-btn-sm"
                           >
                             {d.acao_acionavel.label}
                           </button>
@@ -707,7 +707,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                         <button
                           onClick={() => handleIgnorar(d)}
                           disabled={isPending}
-                          className="rounded border border-zinc-300 bg-white px-2 py-1 text-[10px] text-zinc-600 hover:bg-zinc-50 disabled:opacity-50"
+                          className="ds-btn ds-btn-s ds-btn-sm"
                         >
                           Ignorar
                         </button>
@@ -736,7 +736,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                             <button
                               onClick={() => handleDefinirDataBase(d)}
                               disabled={isPending}
-                              className="rounded bg-pavcon-navy px-2 py-1 text-[10px] font-medium text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                              className="ds-btn ds-btn-p ds-btn-sm"
                             >
                               Salvar
                             </button>
@@ -781,7 +781,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                             <button
                               onClick={() => handleSalvarMapeamentos(d)}
                               disabled={isPending}
-                              className="rounded bg-pavcon-navy px-2 py-1 text-[10px] font-medium text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                              className="ds-btn ds-btn-p ds-btn-sm"
                             >
                               Salvar todos
                             </button>
@@ -877,7 +877,7 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                   <button
                     onClick={enviarPergunta}
                     disabled={chatPensando || !perguntaAtual.trim()}
-                    className="rounded bg-pavcon-navy px-3 py-1.5 text-xs font-medium text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                    className="ds-btn ds-btn-p ds-btn-sm"
                   >
                     Enviar
                   </button>

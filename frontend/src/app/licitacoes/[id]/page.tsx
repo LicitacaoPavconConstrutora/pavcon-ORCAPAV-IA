@@ -1,10 +1,12 @@
 import { createClient } from '@/lib/supabase/server';
+import { AppShell } from '@/components/app-shell';
+import { getUsuarioAtual } from '@/lib/auth';
 import { formatBRL, formatDate, statusColor, statusLabel } from '@/lib/utils';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { ChecklistPreCadastro } from './checklist-pre-cadastro';
 import { DiagnosticoCadastro } from './diagnostico-cadastro';
-import { ExtractionPanel } from './extraction-panel';
+import { ExtractionPanel, type ProgressoExtracao, type ValidacaoExtracao } from './extraction-panel';
 import { FloatingClaudio } from './floating-claudio';
 import { StatusActions } from './status-actions';
 import { PollRefresher } from './poll-refresher';
@@ -15,8 +17,9 @@ export const metadata = { title: 'Orçamento — OrçaPav AI' };
 export const dynamic = 'force-dynamic'; // sempre fresh, refletir estados em transição
 // Server actions desta página (importar JSON manual, cadastrar Orçafascio) fazem
 // múltiplos round-trips ao Supabase. Sem isso, action pesada estoura os 10s
-// default do Vercel Hobby e o spinner fica eterno no cliente.
-export const maxDuration = 60;
+// default do Vercel Hobby e o spinner fica eterno no cliente. O cadastro
+// confere os itens no Orçafascio esperando a fila dele (até ~2,5 min).
+export const maxDuration = 300;
 
 export default async function LicitacaoDetailPage({
   params,
@@ -35,7 +38,7 @@ export default async function LicitacaoDetailPage({
       .order('created_at', { ascending: false }),
     supabase
       .from('extracoes_ocr')
-      .select('id, status, created_at, concluido_em, llm_model, prompt_versao, tokens_input, tokens_output, custo_usd, duracao_ms, json_extraido, json_corrigido, erro_detalhe, revisado_por, revisado_em')
+      .select('id, status, created_at, concluido_em, llm_model, prompt_versao, tokens_input, tokens_output, custo_usd, duracao_ms, json_extraido, json_corrigido, erro_detalhe, revisado_por, revisado_em, progresso, validacao')
       .eq('licitacao_id', id)
       .order('created_at', { ascending: false }),
   ]);
@@ -50,6 +53,24 @@ export default async function LicitacaoDetailPage({
   if (!licResp.data) notFound();
 
   const licitacao = licResp.data;
+  const [usuarioAtual, propostasResp, revisaoResp] = await Promise.all([
+    getUsuarioAtual(),
+    supabase
+      .from('orcamento_propostas')
+      .select('id, status, budget_id, valor_calculado, valor_aplicado, total_edital, desconto_percentual, metodo, criado_por, criado_em, detalhe')
+      .eq('licitacao_id', id)
+      .order('criado_em', { ascending: false })
+      .limit(1),
+    supabase
+      .from('orcamento_revisoes')
+      .select('numero, aprovada_por, aprovada_em, valor_proposta, hash_sha256, status')
+      .eq('licitacao_id', id)
+      .eq('status', 'aprovada')
+      .order('numero', { ascending: false })
+      .limit(1),
+  ]);
+  const ultimaProposta = propostasResp.data?.[0] ?? null;
+  const revisaoAprovada = revisaoResp.data?.[0] ?? null;
   const arquivos = arqResp.data ?? [];
   const extracoes = extrResp.data ?? [];
   const ultimaExtracao = extracoes[0];
@@ -126,36 +147,20 @@ export default async function LicitacaoDetailPage({
   const shouldPoll = inFlightStatuses.has(licitacao.status);
 
   return (
-    <div className="min-h-screen bg-zinc-50">
-      <header className="border-b border-zinc-200 bg-white shadow-sm">
-        {/* Faixa fina navy->orange — identidade Pavcon */}
-        <div className="h-1 w-full bg-gradient-to-r from-pavcon-navy via-pavcon-navy-light to-pavcon-orange" />
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-          <div>
-            <Link href="/dashboard" className="inline-flex items-center gap-1 text-xs font-medium text-pavcon-navy hover:text-pavcon-navy-dark">
-              ← Painel
-            </Link>
-            <h1 className="mt-1 text-xl font-bold tracking-tight text-pavcon-coal">
-              {licitacao.titulo}
-            </h1>
-            {licitacao.numero_edital && (
-              <p className="text-xs text-zinc-500">
-                {licitacao.numero_edital} · {licitacao.orgao_licitante ?? '—'}
-              </p>
-            )}
-          </div>
-          <span
-            className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-medium ${statusColor(licitacao.status)}`}
-          >
-            {statusLabel(licitacao.status)}
-          </span>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-5xl space-y-6 px-6 py-8">
+    <AppShell
+      ativo="painel"
+      voltar={{ href: '/dashboard', rotulo: 'Licitações' }}
+      titulo={licitacao.titulo}
+      subtitulo={
+        licitacao.numero_edital
+          ? `${licitacao.numero_edital} · ${licitacao.orgao_licitante ?? '—'}`
+          : undefined
+      }
+      acao={<span className={statusColor(licitacao.status)}>{statusLabel(licitacao.status)}</span>}
+    >
         {shouldPoll && <PollRefresher />}
 
-        <section className="rounded-lg border border-zinc-200 bg-white p-6">
+        <section className="ds-card p-6">
           <h2 className="text-sm font-semibold text-zinc-900">Arquivos</h2>
           {arquivos.length === 0 ? (
             <p className="mt-2 text-sm text-zinc-500">Nenhum arquivo anexado.</p>
@@ -179,7 +184,7 @@ export default async function LicitacaoDetailPage({
         </section>
 
         {temTotal && (
-          <section className="rounded-lg border border-zinc-200 bg-white p-6">
+          <section className="ds-card p-6">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h2 className="text-sm font-semibold text-zinc-900">
@@ -238,17 +243,13 @@ export default async function LicitacaoDetailPage({
           licitacaoId={licitacao.id}
           status={licitacao.status}
           /*
-           * BDI: prioriza o campo bdi_referencia_edital (preenchido manualmente).
-           * Senão, calcula a partir do total_com_bdi / total_sem_bdi extraído
-           * (mesmo cálculo da seção "Total do orçamento" acima). Antes caía
-           * num fallback hardcoded 22%, que dava divergência visível pro
-           * orçamentista (ex.: edital com BDI real 28,35% mostrava 22% no
-           * painel de Proposta Readequada — confusão sobre qual BDI vale).
+           * BDI: campo bdi_referencia_edital; senão, o implícito na extração
+           * (total com BDI ÷ total sem BDI). Sem nenhum dos dois fica null e o
+           * painel pede o BDI — nada de valor inventado.
            */
-          bdiEdital={Number(
-            licitacao.bdi_referencia_edital ??
-              (totalSemBdi > 0 ? (totalBdi / totalSemBdi) * 100 : 22),
-          )}
+          bdiEdital={licitacao.bdi_referencia_edital != null
+            ? Number(licitacao.bdi_referencia_edital)
+            : totalSemBdi > 0 ? (totalBdi / totalSemBdi) * 100 : null}
           totalEdital={totalComBdi}
           orcamentoBaseId={licitacao.orcafascio_orcamento_base_id ?? null}
           proposta={{
@@ -256,6 +257,25 @@ export default async function LicitacaoDetailPage({
             valor_proposta_pavcon: licitacao.valor_proposta_pavcon,
             orcafascio_proposta_budget_id: licitacao.orcafascio_proposta_budget_id,
           }}
+          usuario={usuarioAtual ? { id: usuarioAtual.id, role: usuarioAtual.role } : null}
+          criadoPor={licitacao.criado_por ?? null}
+          revisaoNumero={licitacao.revisao_numero ?? 1}
+          ultimaProposta={ultimaProposta ? {
+            status: ultimaProposta.status,
+            budget_id: ultimaProposta.budget_id,
+            valor_aplicado: ultimaProposta.valor_aplicado != null ? Number(ultimaProposta.valor_aplicado) : null,
+            valor_calculado: Number(ultimaProposta.valor_calculado),
+            criado_por: ultimaProposta.criado_por,
+            criado_em: ultimaProposta.criado_em,
+            url_final: (ultimaProposta.detalhe as { url_final?: string } | null)?.url_final ?? null,
+            motivo_falha: (ultimaProposta.detalhe as { motivo?: string } | null)?.motivo ?? null,
+          } : null}
+          revisaoAprovada={revisaoAprovada ? {
+            numero: revisaoAprovada.numero,
+            aprovada_em: revisaoAprovada.aprovada_em,
+            valor_proposta: Number(revisaoAprovada.valor_proposta),
+            hash: revisaoAprovada.hash_sha256,
+          } : null}
         />
 
         <StatusActions licitacaoId={licitacao.id} status={licitacao.status} />
@@ -278,6 +298,8 @@ export default async function LicitacaoDetailPage({
                 custo_usd: ultimaExtracao.custo_usd,
                 duracao_ms: ultimaExtracao.duracao_ms,
                 erro_detalhe: ultimaExtracao.erro_detalhe,
+                progresso: (ultimaExtracao.progresso as ProgressoExtracao | null) ?? null,
+                validacao: (ultimaExtracao.validacao as ValidacaoExtracao | null) ?? null,
                 json:
                   (ultimaExtracao.json_corrigido as
                     | { cabecalho: Record<string, unknown>; itens: ExtractedItem[] }
@@ -391,7 +413,7 @@ export default async function LicitacaoDetailPage({
           </section>
         )}
 
-        <section className="rounded-lg border border-zinc-200 bg-white p-6 text-xs text-zinc-500">
+        <section className="ds-card p-6 text-xs text-zinc-500">
           <h2 className="mb-2 text-sm font-semibold text-zinc-900">Custos da extração</h2>
           {ultimaExtracao?.custo_usd != null ? (
             <p>
@@ -404,13 +426,12 @@ export default async function LicitacaoDetailPage({
             <p>Nenhuma extração concluída ainda.</p>
           )}
         </section>
-      </main>
 
       {/* Widget flutuante de suporte — fica fixo no canto direito em todas
           as telas da licitação. Analisa automaticamente ao abrir + permite
           auto-fix em 1-click pros padrões conhecidos. */}
       <FloatingClaudio licitacaoId={licitacao.id} />
-    </div>
+    </AppShell>
   );
 }
 
