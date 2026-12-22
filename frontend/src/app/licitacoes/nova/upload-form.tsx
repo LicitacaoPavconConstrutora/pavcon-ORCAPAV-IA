@@ -174,7 +174,7 @@ export function UploadForm() {
 
   return (
     <form
-      className="space-y-5 rounded-lg border border-zinc-200 bg-white p-6"
+      className="ds-card space-y-5 p-6"
       onSubmit={(e) => {
         e.preventDefault();
         handleSubmit();

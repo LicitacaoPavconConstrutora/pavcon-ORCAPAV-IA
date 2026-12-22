@@ -1,10 +1,10 @@
 import { createClient } from '@/lib/supabase/server';
-import { signOut } from '../login/actions';
 import { formatBRL, formatDate, statusColor, statusLabel } from '@/lib/utils';
 import { getUsuarioAtual } from '@/lib/auth';
 import { RowActions } from './row-actions';
 import Link from 'next/link';
-import Image from 'next/image';
+import { Plus, FileText } from 'lucide-react';
+import { AppShell } from '@/components/app-shell';
 
 export const metadata = { title: 'Painel — OrçaPav AI' };
 
@@ -39,7 +39,6 @@ export default async function DashboardPage({
 }) {
   const params = await searchParams;
   const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
   const usuarioAtual = await getUsuarioAtual();
   const userIsAdmin = usuarioAtual?.ativo === true && usuarioAtual.role === 'admin';
 
@@ -72,62 +71,17 @@ export default async function DashboardPage({
   });
 
   return (
-    <div className="min-h-screen bg-zinc-50">
-      <header className="border-b border-zinc-200 bg-white shadow-sm">
-        {/* Faixa fina navy no topo — identidade da marca Pavcon */}
-        <div className="h-1 w-full bg-gradient-to-r from-pavcon-navy via-pavcon-navy-light to-pavcon-orange" />
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-3">
-          <div className="flex items-center gap-4">
-            <Link href="/dashboard" className="flex items-center gap-3">
-              <Image
-                src="/brand/pavcon-horizontal.jpg"
-                alt="Pavcon Construtora"
-                width={140}
-                height={36}
-                priority
-                className="h-9 w-auto"
-              />
-              <span className="hidden h-8 w-px bg-zinc-200 sm:block" />
-              <div className="hidden sm:block">
-                <p className="text-sm font-bold tracking-tight text-pavcon-coal">
-                  OrçaPav <span className="text-pavcon-orange">AI</span>
-                </p>
-                <p className="text-[10px] text-zinc-500">Automação de orçamentos</p>
-              </div>
-            </Link>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="hidden text-xs text-zinc-500 sm:inline">{user?.email ?? '—'}</span>
-            {userIsAdmin && (
-              <>
-                <Link
-                  href="/dashboard/code-mappings"
-                  className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 hover:border-pavcon-navy hover:bg-pavcon-navy-50 hover:text-pavcon-navy"
-                  title="Mapeamento de códigos descontinuados do Orçafascio"
-                >
-                  Códigos
-                </Link>
-                <Link
-                  href="/dashboard/usuarios"
-                  className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 hover:border-pavcon-navy hover:bg-pavcon-navy-50 hover:text-pavcon-navy"
-                >
-                  Usuários
-                </Link>
-              </>
-            )}
-            <form action={signOut}>
-              <button
-                type="submit"
-                className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 hover:border-pavcon-orange hover:bg-pavcon-orange-50 hover:text-pavcon-orange-dark"
-              >
-                Sair
-              </button>
-            </form>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl px-6 py-8">
+    <AppShell
+      ativo="painel"
+      largura="larga"
+      titulo="Orçamentos"
+      subtitulo={`${licitacoes?.length ?? 0} licitação(ões) cadastrada(s)`}
+      acao={
+        <Link href="/licitacoes/nova" className="ds-btn ds-btn-p">
+          <Plus size={16} /> Novo orçamento
+        </Link>
+      }
+    >
         {params.error && (
           <div className="mb-6 rounded-md bg-red-50 p-3 text-sm text-red-800">
             {decodeURIComponent(params.error)}
@@ -138,22 +92,6 @@ export default async function DashboardPage({
             Licitação removida.
           </div>
         )}
-        <div className="mb-6 flex items-center justify-between">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-pavcon-coal">Orçamentos</h2>
-            <p className="text-xs text-zinc-500">
-              {licitacoes?.length ?? 0} licitação(ões) cadastrada(s)
-            </p>
-          </div>
-          <Link
-            href="/licitacoes/nova"
-            className="inline-flex items-center gap-2 rounded-md bg-pavcon-navy px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-pavcon-navy-dark"
-          >
-            <span className="text-pavcon-orange">+</span>
-            Novo orçamento
-          </Link>
-        </div>
-
         {error && (
           <div className="rounded-md bg-red-50 p-4 text-sm text-red-800">
             Erro ao carregar licitações: {error.message}
@@ -161,9 +99,9 @@ export default async function DashboardPage({
         )}
 
         {!error && (!licitacoes || licitacoes.length === 0) && (
-          <div className="rounded-lg border border-dashed border-pavcon-navy/30 bg-white p-12 text-center shadow-sm">
+          <div className="ds-card p-12 text-center">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-pavcon-navy-50">
-              <span className="text-2xl text-pavcon-navy">📄</span>
+              <FileText size={22} className="text-pavcon-navy" />
             </div>
             <p className="text-sm text-zinc-600">
               Nenhum orçamento cadastrado ainda. Clique em <strong className="text-pavcon-navy">Novo orçamento</strong> pra começar.
@@ -172,9 +110,9 @@ export default async function DashboardPage({
         )}
 
         {licitacoes && licitacoes.length > 0 && (
-          <div className="overflow-hidden rounded-lg border border-zinc-200 bg-white shadow-sm">
+          <div className="ds-card overflow-hidden">
             <table className="min-w-full divide-y divide-zinc-200 text-sm">
-              <thead className="bg-pavcon-navy-50">
+              <thead className="bg-zinc-50">
                 <tr>
                   <Th>Título / Edital</Th>
                   <Th>Órgão</Th>
@@ -194,7 +132,7 @@ export default async function DashboardPage({
                       ? valorExtraido - valorRef
                       : null;
                   return (
-                    <tr key={l.id} className="transition hover:bg-pavcon-navy-50/50">
+                    <tr key={l.id} className="transition-colors hover:bg-zinc-50">
                       <td className="px-4 py-3 align-top">
                         <Link href={`/licitacoes/${l.id}`} className="font-semibold text-pavcon-navy hover:text-pavcon-navy-dark hover:underline">
                           {l.titulo}
@@ -212,7 +150,7 @@ export default async function DashboardPage({
                         )}
                       </td>
                       <td className="px-4 py-3 align-top">
-                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${statusColor(l.status)}`}>
+                        <span className={statusColor(l.status)}>
                           {statusLabel(l.status)}
                         </span>
                         {l.aguarda_acao_humana && (
@@ -261,8 +199,7 @@ export default async function DashboardPage({
             </table>
           </div>
         )}
-      </main>
-    </div>
+    </AppShell>
   );
 }
 
@@ -275,7 +212,7 @@ function Th({
 }) {
   return (
     <th
-      className={`px-4 py-2 text-left text-xs font-semibold uppercase tracking-wide text-zinc-500 ${className}`}
+      className={`ds-micro px-4 py-3 text-left ${className}`}
     >
       {children}
     </th>

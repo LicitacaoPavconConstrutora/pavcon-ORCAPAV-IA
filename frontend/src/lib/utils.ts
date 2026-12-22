@@ -21,20 +21,30 @@ const STATUS_LABEL: Record<string, string> = {
   arquivada: 'Arquivada',
 };
 
+// Pílulas de status conforme a tabela "Pill" do Design System SGQ Pavcon:
+// vermelho = erro; âmbar = pendente / aguardando pessoa; azul = em execução;
+// verde = concluído; neutro = elaboração / inativo.
+const PILL_VERMELHO = 'ds-pill bg-red-50 text-red-600 border-red-200';
+const PILL_AMBAR = 'ds-pill bg-amber-50 text-amber-800 border-amber-200';
+const PILL_ANALISE = 'ds-pill bg-marca-fundo text-amber-800 border-amber-200';
+const PILL_AZUL = 'ds-pill bg-blue-50 text-blue-600 border-blue-200';
+const PILL_VERDE = 'ds-pill bg-emerald-50 text-emerald-700 border-emerald-200';
+const PILL_NEUTRO = 'ds-pill bg-zinc-50 text-zinc-700 border-zinc-200';
+
 const STATUS_COLOR: Record<string, string> = {
-  rascunho: 'bg-zinc-200 text-zinc-700',
-  aguardando_extracao: 'bg-amber-100 text-amber-800',
-  extraindo: 'bg-amber-200 text-amber-900',
-  extracao_concluida: 'bg-emerald-100 text-emerald-800',
-  aguardando_revisao_humana: 'bg-blue-100 text-blue-800',
-  criando_composicoes_edital: 'bg-amber-200 text-amber-900',
-  criando_orcamento_base: 'bg-amber-200 text-amber-900',
-  fase1_concluida: 'bg-emerald-200 text-emerald-900',
-  definindo_estrategia: 'bg-blue-100 text-blue-800',
-  gerando_proposta: 'bg-amber-200 text-amber-900',
-  finalizado: 'bg-emerald-300 text-emerald-900',
-  erro: 'bg-red-100 text-red-800',
-  arquivada: 'bg-zinc-300 text-zinc-700',
+  rascunho: PILL_NEUTRO,
+  aguardando_extracao: PILL_AMBAR,
+  extraindo: PILL_AZUL,
+  extracao_concluida: PILL_VERDE,
+  aguardando_revisao_humana: PILL_AMBAR,
+  criando_composicoes_edital: PILL_AZUL,
+  criando_orcamento_base: PILL_AZUL,
+  fase1_concluida: PILL_VERDE,
+  definindo_estrategia: PILL_ANALISE,
+  gerando_proposta: PILL_AZUL,
+  finalizado: PILL_VERDE,
+  erro: PILL_VERMELHO,
+  arquivada: PILL_NEUTRO,
 };
 
 export function statusLabel(status: string) {
@@ -42,7 +52,7 @@ export function statusLabel(status: string) {
 }
 
 export function statusColor(status: string) {
-  return STATUS_COLOR[status] ?? 'bg-zinc-100 text-zinc-700';
+  return STATUS_COLOR[status] ?? PILL_NEUTRO;
 }
 
 export function formatBRL(value: number | null | undefined) {

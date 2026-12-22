@@ -343,7 +343,7 @@ export function ProposalCard({
       )}
 
       {isAdmin && result && (
-        <div className="space-y-2 rounded-md border border-zinc-200 bg-white p-3 text-xs">
+        <div className="ds-card space-y-2 p-3 text-xs">
           <label className="flex items-center gap-2 font-medium text-zinc-800">
             <input type="checkbox" checked={usarOverride} onChange={(e) => setUsarOverride(e.target.checked)} />
             Usar um valor diferente do calculado (somente administrador, fica registrado)
@@ -382,7 +382,7 @@ export function ProposalCard({
         <button
           onClick={handleCalc}
           disabled={isPending || !descontoValido || bdiEdital == null}
-          className="rounded-md bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+          className="ds-btn ds-btn-p"
         >
           {isPending ? 'Processando…' : 'Calcular proposta'}
         </button>
@@ -398,7 +398,7 @@ export function ProposalCard({
             onClick={handleCadastrar}
             disabled={isPending || !result || !orcamentoBaseId || (precisaAceite && !aceitarMo) || !overrideValido}
             title={!orcamentoBaseId ? 'Cadastre o orçamento base primeiro' : undefined}
-            className="rounded-md bg-purple-600 px-3 py-2 text-sm font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+            className="ds-btn ds-btn-p"
           >
             Gerar proposta no Orçafascio
           </button>
@@ -440,7 +440,7 @@ export function ProposalCard({
             <button
               onClick={handleAprovar}
               disabled={isPending}
-              className="rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              className="ds-btn ds-btn-p"
             >
               Aprovar proposta
             </button>

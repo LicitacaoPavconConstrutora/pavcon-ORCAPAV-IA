@@ -110,7 +110,7 @@ export function StatusActions({ licitacaoId, status }: Props) {
               <button
                 onClick={handleResetOrcafascio}
                 disabled={isPending}
-                className="mt-2 rounded bg-blue-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                className="ds-btn ds-btn-p ds-btn-sm mt-2"
               >
                 Refazer cadastramento
               </button>
@@ -126,7 +126,7 @@ export function StatusActions({ licitacaoId, status }: Props) {
               <button
                 onClick={handleResetToReview}
                 disabled={isPending}
-                className="mt-2 rounded bg-amber-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+                className="ds-btn ds-btn-p ds-btn-sm mt-2"
               >
                 Voltar pra revisão
               </button>
@@ -143,7 +143,7 @@ export function StatusActions({ licitacaoId, status }: Props) {
               <button
                 onClick={handleResetToDraft}
                 disabled={isPending}
-                className="mt-2 rounded bg-red-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                className="ds-btn ds-btn-d ds-btn-sm mt-2"
               >
                 Apagar extração e recomeçar
               </button>

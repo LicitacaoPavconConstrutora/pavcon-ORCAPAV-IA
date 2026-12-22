@@ -1,54 +1,462 @@
 @import "tailwindcss";
 
 /* =============================================================================
- * Identidade visual Pavcon Construtora — paleta oficial extraída da logo.
- * Usado como `bg-pavcon-navy`, `text-pavcon-orange`, etc. via Tailwind v4
- * theme tokens (@theme inline + --color-* abaixo).
- * Manter sincronizado com 04 - MANUAL da marca.
+ * Design System SGQ Pavcon (dez/2026) — base única de cores do OrçaPav.
+ *
+ * Regras (do Design System):
+ *  - Toda cor sai daqui (ou de src/lib/cores.ts, que espelha esta base e é
+ *    conferido por teste). Não escrever #hex/rgb() em componente.
+ *  - Cada cor é uma escada: forte (letra pequena sobre fundo claro), base
+ *    (ícone, número, botão), media (área pintada), borda (contorno de selo e
+ *    card colorido), fundo (fundo de selo, card e linha destacada).
+ *  - Laranja #F39200 é marca, não atenção. Atenção é âmbar.
+ *
+ * As paletas padrão do Tailwind (zinc, emerald, red, amber, blue…) são
+ * remapeadas para esta escada em @theme, então as telas antigas passam a usar
+ * as cores do SGQ sem precisar reescrever cada classe.
  * ========================================================================== */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  /* Azul — ação e informação */
+  --azul-forte: #1b3574;
+  --azul-base: #2f4f9e;
+  --azul-media: #a2b4e1;
+  --azul-borda: #cad4ed;
+  --azul-fundo: #edf1fa;
+  --azul-realce: #375cb9;
+  /* Verde — sucesso */
+  --verde-forte: #1a7459;
+  --verde-base: #2b9474;
+  --verde-media: #a2e2ce;
+  --verde-borda: #caede2;
+  --verde-fundo: #edfaf6;
+  /* Vermelho — erro, perigo, atraso */
+  --vermelho-forte: #791b15;
+  --vermelho-base: #b4322a;
+  --vermelho-media: #e6a29e;
+  --vermelho-borda: #efcac7;
+  --vermelho-fundo: #fbedec;
+  /* Âmbar — atenção */
+  --ambar-forte: #7d5312;
+  --ambar-base: #b87b1e;
+  --ambar-media: #ecca98;
+  --ambar-borda: #f2e0c4;
+  --ambar-fundo: #fcf5eb;
+  /* Roxo — estratégico, triagem (cor do setor Licitação) */
+  --roxo-forte: #3d226d;
+  --roxo-base: #653fa6;
+  --roxo-media: #bba8dc;
+  --roxo-borda: #d8cdea;
+  --roxo-fundo: #f2eef9;
+  /* Piscina — respondido */
+  --piscina-forte: #196576;
+  --piscina-base: #288195;
+  --piscina-media: #a0d7e3;
+  --piscina-borda: #c9e7ee;
+  --piscina-fundo: #edf8fa;
+  /* Rosa */
+  --rosa-forte: #721d46;
+  --rosa-base: #ab366e;
+  --rosa-media: #e0a4c1;
+  --rosa-borda: #eccbdb;
+  --rosa-fundo: #f9eef3;
+  /* Neutros */
+  --neutro-tinta: #09172a;
+  --neutro-texto2: #3a4f66;
+  --neutro-texto3: #5b6e80;
+  --neutro-apagado: #94a3b8;
+  --neutro-linha-forte: #cbd5e1;
+  --neutro-linha: #e2e8f0;
+  --neutro-fundo: #eef2f8;
+  --neutro-fundo2: #f7f9fc;
+  --neutro-marinho: #060f23;
+  --neutro-marinho2: #0a1a35;
+  --neutro-branco: #ffffff;
+  /* Marca */
+  --marca-laranja: #f39200;
+  --marca-laranja-fundo: #fff4e0;
+  --marca-laranja-texto: #a86300;
+  /* Linhas */
+  --linha-sutil: rgba(10, 22, 40, 0.07);
+  --linha-visivel: rgba(10, 22, 40, 0.13);
 
-  /* Paleta institucional Pavcon */
-  --pavcon-navy: #084088;       /* azul institucional — primary */
-  --pavcon-navy-dark: #052f63;
-  --pavcon-navy-light: #1a5ab0;
-  --pavcon-navy-50: #eef3fa;
-  --pavcon-orange: #f09000;     /* laranja construção — accent */
-  --pavcon-orange-dark: #c47500;
-  --pavcon-orange-light: #ffac3a;
-  --pavcon-orange-50: #fff4e0;
-  --pavcon-coal: #383838;       /* antracite — wordmark */
-  --pavcon-coal-soft: #686868;
+  /* Degradês */
+  --degrade-botao: linear-gradient(135deg, #2f4f9e, #1b3574);
+  --degrade-botao-hover: linear-gradient(135deg, #375cb9, #2f4f9e);
+  --degrade-lateral: linear-gradient(180deg, #060f23 0%, #0a1a35 100%);
+  --degrade-area: linear-gradient(160deg, #edf1fa 0%, #eef2f8 100%);
+  --degrade-card: linear-gradient(160deg, #ffffff, #f7f9fc);
+
+  /* Sombras */
+  --sombra-sm: 0 2px 5px rgba(10, 22, 40, 0.06), 0 1px 2px rgba(10, 22, 40, 0.04);
+  --sombra-card: 0 2px 4px rgba(10, 22, 40, 0.04), 0 8px 22px rgba(10, 22, 40, 0.06);
+  --sombra-card-hover: 0 6px 20px rgba(10, 22, 40, 0.1), 0 2px 6px rgba(10, 22, 40, 0.05);
+  --sombra-md: 0 6px 16px rgba(10, 22, 40, 0.09);
+  --sombra-lg: 0 16px 40px rgba(10, 22, 40, 0.13);
+  --sombra-modal: 0 32px 80px rgba(6, 15, 35, 0.28), 0 8px 20px rgba(6, 15, 35, 0.1);
+  --sombra-inner: inset 0 1px 3px rgba(10, 22, 40, 0.06);
+  --sombra-botao: 0 2px 8px rgba(47, 79, 158, 0.2);
+  --sombra-botao-hover: 0 4px 18px rgba(47, 79, 158, 0.42);
+  --sombra-foco: 0 0 0 3.5px rgba(47, 79, 158, 0.12);
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-background: var(--neutro-fundo);
+  --color-foreground: var(--neutro-tinta);
+  --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
 
-  /* Tokens da marca expostos como utilitários Tailwind */
-  --color-pavcon-navy: var(--pavcon-navy);
-  --color-pavcon-navy-dark: var(--pavcon-navy-dark);
-  --color-pavcon-navy-light: var(--pavcon-navy-light);
-  --color-pavcon-navy-50: var(--pavcon-navy-50);
-  --color-pavcon-orange: var(--pavcon-orange);
-  --color-pavcon-orange-dark: var(--pavcon-orange-dark);
-  --color-pavcon-orange-light: var(--pavcon-orange-light);
-  --color-pavcon-orange-50: var(--pavcon-orange-50);
-  --color-pavcon-coal: var(--pavcon-coal);
-  --color-pavcon-coal-soft: var(--pavcon-coal-soft);
+  /* ---- Tokens nomeados do Design System (uso preferencial em código novo) */
+  --color-azul-forte: var(--azul-forte);
+  --color-azul-base: var(--azul-base);
+  --color-azul-media: var(--azul-media);
+  --color-azul-borda: var(--azul-borda);
+  --color-azul-fundo: var(--azul-fundo);
+  --color-azul-realce: var(--azul-realce);
+  --color-verde-forte: var(--verde-forte);
+  --color-verde-base: var(--verde-base);
+  --color-verde-media: var(--verde-media);
+  --color-verde-borda: var(--verde-borda);
+  --color-verde-fundo: var(--verde-fundo);
+  --color-vermelho-forte: var(--vermelho-forte);
+  --color-vermelho-base: var(--vermelho-base);
+  --color-vermelho-media: var(--vermelho-media);
+  --color-vermelho-borda: var(--vermelho-borda);
+  --color-vermelho-fundo: var(--vermelho-fundo);
+  --color-ambar-forte: var(--ambar-forte);
+  --color-ambar-base: var(--ambar-base);
+  --color-ambar-media: var(--ambar-media);
+  --color-ambar-borda: var(--ambar-borda);
+  --color-ambar-fundo: var(--ambar-fundo);
+  --color-roxo-forte: var(--roxo-forte);
+  --color-roxo-base: var(--roxo-base);
+  --color-roxo-fundo: var(--roxo-fundo);
+  --color-tinta: var(--neutro-tinta);
+  --color-texto2: var(--neutro-texto2);
+  --color-texto3: var(--neutro-texto3);
+  --color-linha: var(--neutro-linha);
+  --color-fundo: var(--neutro-fundo);
+  --color-fundo2: var(--neutro-fundo2);
+  --color-marinho: var(--neutro-marinho);
+  --color-marinho2: var(--neutro-marinho2);
+  --color-marca: var(--marca-laranja);
+  --color-marca-fundo: var(--marca-laranja-fundo);
+  --color-marca-texto: var(--marca-laranja-texto);
+
+  /* ---- Nomes antigos da marca, agora apontando para o SGQ */
+  --color-pavcon-navy: var(--azul-base);
+  --color-pavcon-navy-dark: var(--azul-forte);
+  --color-pavcon-navy-light: var(--azul-realce);
+  --color-pavcon-navy-50: var(--azul-fundo);
+  --color-pavcon-orange: var(--marca-laranja);
+  --color-pavcon-orange-dark: var(--marca-laranja-texto);
+  --color-pavcon-orange-light: var(--marca-laranja);
+  --color-pavcon-orange-50: var(--marca-laranja-fundo);
+  --color-pavcon-coal: var(--neutro-tinta);
+  --color-pavcon-coal-soft: var(--neutro-texto3);
+
+  /* ---- Paletas do Tailwind remapeadas para a escada do SGQ.
+   * 50/100 = fundo · 200 = borda · 300/400 = media · 500/600 = base ·
+   * 700+ = forte. Neutros seguem C.bg2 → C.t1. */
+  --color-zinc-50: var(--neutro-fundo2);
+  --color-zinc-100: var(--neutro-fundo);
+  --color-zinc-200: var(--neutro-linha);
+  --color-zinc-300: var(--neutro-linha-forte);
+  --color-zinc-400: var(--neutro-apagado);
+  --color-zinc-500: var(--neutro-texto3);
+  --color-zinc-600: var(--neutro-texto3);
+  --color-zinc-700: var(--neutro-texto2);
+  --color-zinc-800: var(--neutro-tinta);
+  --color-zinc-900: var(--neutro-tinta);
+  --color-zinc-950: var(--neutro-marinho);
+  --color-slate-50: var(--neutro-fundo2);
+  --color-slate-100: var(--neutro-fundo);
+  --color-slate-200: var(--neutro-linha);
+  --color-slate-300: var(--neutro-linha-forte);
+  --color-slate-400: var(--neutro-apagado);
+  --color-slate-500: var(--neutro-texto3);
+  --color-slate-600: var(--neutro-texto3);
+  --color-slate-700: var(--neutro-texto2);
+  --color-slate-800: var(--neutro-tinta);
+  --color-slate-900: var(--neutro-tinta);
+  --color-gray-50: var(--neutro-fundo2);
+  --color-gray-100: var(--neutro-fundo);
+  --color-gray-200: var(--neutro-linha);
+  --color-gray-300: var(--neutro-linha-forte);
+  --color-gray-400: var(--neutro-apagado);
+  --color-gray-500: var(--neutro-texto3);
+  --color-gray-600: var(--neutro-texto3);
+  --color-gray-700: var(--neutro-texto2);
+  --color-gray-800: var(--neutro-tinta);
+  --color-gray-900: var(--neutro-tinta);
+
+  --color-blue-50: var(--azul-fundo);
+  --color-blue-100: var(--azul-fundo);
+  --color-blue-200: var(--azul-borda);
+  --color-blue-300: var(--azul-media);
+  --color-blue-400: var(--azul-media);
+  --color-blue-500: var(--azul-base);
+  --color-blue-600: var(--azul-base);
+  --color-blue-700: var(--azul-forte);
+  --color-blue-800: var(--azul-forte);
+  --color-blue-900: var(--azul-forte);
+  --color-sky-50: var(--azul-fundo);
+  --color-sky-100: var(--azul-fundo);
+  --color-sky-200: var(--azul-borda);
+  --color-sky-500: var(--azul-base);
+  --color-sky-600: var(--azul-base);
+  --color-sky-700: var(--azul-forte);
+  --color-sky-800: var(--azul-forte);
+  --color-indigo-50: var(--azul-fundo);
+  --color-indigo-100: var(--azul-fundo);
+  --color-indigo-200: var(--azul-borda);
+  --color-indigo-500: var(--azul-base);
+  --color-indigo-600: var(--azul-base);
+  --color-indigo-700: var(--azul-forte);
+  --color-indigo-800: var(--azul-forte);
+
+  --color-emerald-50: var(--verde-fundo);
+  --color-emerald-100: var(--verde-fundo);
+  --color-emerald-200: var(--verde-borda);
+  --color-emerald-300: var(--verde-media);
+  --color-emerald-400: var(--verde-media);
+  --color-emerald-500: var(--verde-base);
+  --color-emerald-600: var(--verde-base);
+  --color-emerald-700: var(--verde-forte);
+  --color-emerald-800: var(--verde-forte);
+  --color-emerald-900: var(--verde-forte);
+  --color-green-50: var(--verde-fundo);
+  --color-green-100: var(--verde-fundo);
+  --color-green-200: var(--verde-borda);
+  --color-green-300: var(--verde-media);
+  --color-green-500: var(--verde-base);
+  --color-green-600: var(--verde-base);
+  --color-green-700: var(--verde-forte);
+  --color-green-800: var(--verde-forte);
+
+  --color-red-50: var(--vermelho-fundo);
+  --color-red-100: var(--vermelho-fundo);
+  --color-red-200: var(--vermelho-borda);
+  --color-red-300: var(--vermelho-media);
+  --color-red-400: var(--vermelho-media);
+  --color-red-500: var(--vermelho-base);
+  --color-red-600: var(--vermelho-base);
+  --color-red-700: var(--vermelho-forte);
+  --color-red-800: var(--vermelho-forte);
+  --color-red-900: var(--vermelho-forte);
+  --color-rose-50: var(--vermelho-fundo);
+  --color-rose-100: var(--vermelho-fundo);
+  --color-rose-200: var(--vermelho-borda);
+  --color-rose-500: var(--vermelho-base);
+  --color-rose-600: var(--vermelho-base);
+  --color-rose-700: var(--vermelho-forte);
+  --color-rose-800: var(--vermelho-forte);
+
+  /* Atenção = âmbar (amarelo e laranja de status também viram âmbar). */
+  --color-amber-50: var(--ambar-fundo);
+  --color-amber-100: var(--ambar-fundo);
+  --color-amber-200: var(--ambar-borda);
+  --color-amber-300: var(--ambar-media);
+  --color-amber-400: var(--ambar-media);
+  --color-amber-500: var(--ambar-base);
+  --color-amber-600: var(--ambar-base);
+  --color-amber-700: var(--ambar-forte);
+  --color-amber-800: var(--ambar-forte);
+  --color-amber-900: var(--ambar-forte);
+  --color-yellow-50: var(--ambar-fundo);
+  --color-yellow-100: var(--ambar-fundo);
+  --color-yellow-200: var(--ambar-borda);
+  --color-yellow-500: var(--ambar-base);
+  --color-yellow-600: var(--ambar-base);
+  --color-yellow-700: var(--ambar-forte);
+  --color-yellow-800: var(--ambar-forte);
+  --color-orange-50: var(--ambar-fundo);
+  --color-orange-100: var(--ambar-fundo);
+  --color-orange-200: var(--ambar-borda);
+  --color-orange-500: var(--ambar-base);
+  --color-orange-600: var(--ambar-base);
+  --color-orange-700: var(--ambar-forte);
+  --color-orange-800: var(--ambar-forte);
+
+  --color-purple-50: var(--roxo-fundo);
+  --color-purple-100: var(--roxo-fundo);
+  --color-purple-200: var(--roxo-borda);
+  --color-purple-300: var(--roxo-media);
+  --color-purple-500: var(--roxo-base);
+  --color-purple-600: var(--roxo-base);
+  --color-purple-700: var(--roxo-forte);
+  --color-purple-800: var(--roxo-forte);
+  --color-purple-900: var(--roxo-forte);
+  --color-violet-50: var(--roxo-fundo);
+  --color-violet-100: var(--roxo-fundo);
+  --color-violet-200: var(--roxo-borda);
+  --color-violet-500: var(--roxo-base);
+  --color-violet-600: var(--roxo-base);
+  --color-violet-700: var(--roxo-forte);
+  --color-violet-800: var(--roxo-forte);
+
+  --color-teal-50: var(--piscina-fundo);
+  --color-teal-100: var(--piscina-fundo);
+  --color-teal-200: var(--piscina-borda);
+  --color-teal-500: var(--piscina-base);
+  --color-teal-600: var(--piscina-base);
+  --color-teal-700: var(--piscina-forte);
+  --color-teal-800: var(--piscina-forte);
+  --color-cyan-50: var(--piscina-fundo);
+  --color-cyan-100: var(--piscina-fundo);
+  --color-cyan-200: var(--piscina-borda);
+  --color-cyan-500: var(--piscina-base);
+  --color-cyan-600: var(--piscina-base);
+  --color-cyan-700: var(--piscina-forte);
+  --color-cyan-800: var(--piscina-forte);
+
+  --color-pink-50: var(--rosa-fundo);
+  --color-pink-100: var(--rosa-fundo);
+  --color-pink-200: var(--rosa-borda);
+  --color-pink-500: var(--rosa-base);
+  --color-pink-600: var(--rosa-base);
+  --color-pink-700: var(--rosa-forte);
+  --color-pink-800: var(--rosa-forte);
+
+  /* Raios: botão/campo 8 · item lateral 12 · card/modal 16 · superfície 20 */
+  --radius-md: 8px;
+  --radius-lg: 8px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+
+  /* Sombras */
+  --shadow-sm: var(--sombra-sm);
+  --shadow: var(--sombra-card);
+  --shadow-md: var(--sombra-md);
+  --shadow-lg: var(--sombra-lg);
+  --shadow-xl: var(--sombra-lg);
+  --shadow-2xl: var(--sombra-modal);
 }
 
-/* Dark mode automatico desativado — a identidade Pavcon e light-themed.
- * O background ficava preto quando o user tinha dark mode no SO e qualquer
- * area sem bg explicita "vazava" o fundo escuro do body. Mantemos light
- * em todas as telas. */
-
+/* Identidade Pavcon é clara; sem modo escuro automático. */
 body {
-  background: #f8fafc; /* zinc-50 — base clara consistente com cards brancos */
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--degrade-area);
+  background-attachment: fixed;
+  color: var(--neutro-tinta);
+  font-family: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+/* ---- Componentes do Design System ---------------------------------------- */
+@layer components {
+  /* PH — cabeçalho de página: barra laranja de 3px, título e subtítulo. */
+  .ds-ph {
+    border-left: 3px solid var(--marca-laranja);
+    padding-left: 14px;
+  }
+  .ds-ph-titulo {
+    font-size: 22px;
+    font-weight: 900;
+    line-height: 1.1;
+    letter-spacing: -0.4px;
+    color: var(--neutro-tinta);
+  }
+  .ds-ph-sub {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--neutro-texto3);
+    margin-top: 4px;
+  }
+
+  /* Card — superfície branca com degradê leve, raio 16, sombra suave. */
+  .ds-card {
+    background: var(--degrade-card);
+    border: 1px solid var(--linha-sutil);
+    border-radius: 16px;
+    box-shadow: var(--sombra-card);
+    transition: box-shadow 0.2s, transform 0.2s;
+  }
+  .ds-card-accent { border-top: 3px solid var(--azul-base); }
+  .ds-card-orange { border-top: 3px solid var(--marca-laranja); }
+  a.ds-card:hover, .ds-card-clicavel:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--sombra-card-hover);
+  }
+
+  /* Btn — p principal, s secundária, g sem fundo, d excluir. */
+  .ds-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.2;
+    transition: background 0.16s, box-shadow 0.16s, transform 0.16s, color 0.16s;
+    cursor: pointer;
+  }
+  .ds-btn:active { transform: scale(0.965); }
+  .ds-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+  .ds-btn-sm { font-size: 12px; padding: 5px 14px; }
+  .ds-btn-p { background: var(--degrade-botao); color: #fff; box-shadow: var(--sombra-botao); }
+  .ds-btn-p:hover:not(:disabled) { background: var(--degrade-botao-hover); box-shadow: var(--sombra-botao-hover); }
+  .ds-btn-s { background: var(--neutro-branco); color: var(--neutro-tinta); border: 1px solid var(--linha-visivel); box-shadow: var(--sombra-sm); }
+  .ds-btn-s:hover:not(:disabled) { background: var(--neutro-fundo2); }
+  .ds-btn-g { background: transparent; color: var(--azul-base); }
+  .ds-btn-g:hover:not(:disabled) { background: var(--azul-fundo); }
+  .ds-btn-d { background: var(--vermelho-fundo); color: var(--vermelho-base); border: 1px solid var(--vermelho-borda); }
+  .ds-btn-d:hover:not(:disabled) { background: var(--vermelho-borda); }
+
+  /* Pill — pílula de status com ponto. A cor vem da classe do status. */
+  .ds-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 99px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.35;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .ds-pill::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 99px;
+    background: currentColor;
+    box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 18%, transparent);
+  }
+
+  /* Rótulo em caixa alta (micro). */
+  .ds-micro {
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1.35;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--neutro-texto3);
+  }
+  .ds-metric {
+    font-size: 26px;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -0.4px;
+    color: var(--neutro-tinta);
+  }
+}
+
+@layer base {
+  /* Inp — campos: borda 1,5px, raio 8, foco azul com anel. */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]),
+  select,
+  textarea {
+    border-radius: 8px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]):focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: var(--azul-base);
+    box-shadow: var(--sombra-foco);
+  }
 }

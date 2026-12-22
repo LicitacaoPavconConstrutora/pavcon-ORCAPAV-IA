@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import { AppShell } from '@/components/app-shell';
 import { requireAdmin } from '@/lib/auth';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { formatDate } from '@/lib/utils';
@@ -8,7 +8,7 @@ export const metadata = { title: 'Códigos descontinuados — OrçaPav AI' };
 export const dynamic = 'force-dynamic';
 
 export default async function CodeMappingsPage() {
-  const me = await requireAdmin();
+  await requireAdmin();
   const admin = createAdminClient();
   const { data: mappings } = await admin
     .from('orcafascio_code_mappings')
@@ -19,20 +19,12 @@ export default async function CodeMappingsPage() {
   const mapeados = (mappings ?? []).filter((m) => m.codigo_substituto);
 
   return (
-    <div className="min-h-screen">
-      <header className="border-b border-zinc-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
-          <div>
-            <Link href="/dashboard" className="text-xs text-zinc-500 hover:text-zinc-900">
-              ← Painel
-            </Link>
-            <h1 className="text-lg font-semibold text-zinc-900">Códigos descontinuados</h1>
-          </div>
-          <div className="text-xs text-zinc-500">{me.email}</div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-6 px-6 py-8">
+    <AppShell
+      ativo="codigos"
+      largura="larga"
+      titulo="Códigos descontinuados"
+      subtitulo="Substitutos para códigos que o Orçafascio não reconhece mais"
+    >
         <section className="rounded-md bg-blue-50 p-4 text-sm text-blue-900">
           <p className="font-medium">Como funciona</p>
           <p className="mt-1 text-xs">
@@ -73,7 +65,7 @@ export default async function CodeMappingsPage() {
         )}
 
         {(mappings ?? []).length === 0 && (
-          <section className="rounded-md border border-zinc-200 bg-white p-6 text-center">
+          <section className="ds-card p-6 text-center">
             <p className="text-sm text-zinc-500">
               Nenhum código descontinuado registrado ainda. Quando o sistema encontrar codes que o Orçafascio não aceita, eles vão aparecer aqui automaticamente.
             </p>
@@ -83,7 +75,6 @@ export default async function CodeMappingsPage() {
         <p className="text-[11px] text-zinc-400">
           Última atualização: {mappings && mappings[0] ? formatDate(mappings[0].atualizado_em) : '—'}
         </p>
-      </main>
-    </div>
+    </AppShell>
   );
 }

@@ -59,7 +59,7 @@ export function DiagnosticoCadastro({ servicos, totalExtraido, resumo }: Props) 
   const itensProvavelmenteIncompletos = servicos.filter(isPendente);
 
   return (
-    <section className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6">
+    <section className="ds-card space-y-4 p-6">
       <div className="flex items-start justify-between gap-4">
         <div>
           <h2 className="text-sm font-semibold text-zinc-900">
@@ -73,7 +73,7 @@ export function DiagnosticoCadastro({ servicos, totalExtraido, resumo }: Props) 
           href={resumo.budget_url}
           target="_blank"
           rel="noreferrer"
-          className="rounded-md bg-purple-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-purple-700"
+          className="ds-btn ds-btn-p ds-btn-sm"
         >
           Abrir orçamento no Orçafascio →
         </a>

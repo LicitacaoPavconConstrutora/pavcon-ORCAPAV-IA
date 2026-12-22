@@ -1,4 +1,5 @@
 import { createClient } from '@/lib/supabase/server';
+import { AppShell } from '@/components/app-shell';
 import { getUsuarioAtual } from '@/lib/auth';
 import { formatBRL, formatDate, statusColor, statusLabel } from '@/lib/utils';
 import Link from 'next/link';
@@ -145,36 +146,20 @@ export default async function LicitacaoDetailPage({
   const shouldPoll = inFlightStatuses.has(licitacao.status);
 
   return (
-    <div className="min-h-screen bg-zinc-50">
-      <header className="border-b border-zinc-200 bg-white shadow-sm">
-        {/* Faixa fina navy->orange — identidade Pavcon */}
-        <div className="h-1 w-full bg-gradient-to-r from-pavcon-navy via-pavcon-navy-light to-pavcon-orange" />
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-          <div>
-            <Link href="/dashboard" className="inline-flex items-center gap-1 text-xs font-medium text-pavcon-navy hover:text-pavcon-navy-dark">
-              ← Painel
-            </Link>
-            <h1 className="mt-1 text-xl font-bold tracking-tight text-pavcon-coal">
-              {licitacao.titulo}
-            </h1>
-            {licitacao.numero_edital && (
-              <p className="text-xs text-zinc-500">
-                {licitacao.numero_edital} · {licitacao.orgao_licitante ?? '—'}
-              </p>
-            )}
-          </div>
-          <span
-            className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-medium ${statusColor(licitacao.status)}`}
-          >
-            {statusLabel(licitacao.status)}
-          </span>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-5xl space-y-6 px-6 py-8">
+    <AppShell
+      ativo="painel"
+      voltar={{ href: '/dashboard', rotulo: 'Licitações' }}
+      titulo={licitacao.titulo}
+      subtitulo={
+        licitacao.numero_edital
+          ? `${licitacao.numero_edital} · ${licitacao.orgao_licitante ?? '—'}`
+          : undefined
+      }
+      acao={<span className={statusColor(licitacao.status)}>{statusLabel(licitacao.status)}</span>}
+    >
         {shouldPoll && <PollRefresher />}
 
-        <section className="rounded-lg border border-zinc-200 bg-white p-6">
+        <section className="ds-card p-6">
           <h2 className="text-sm font-semibold text-zinc-900">Arquivos</h2>
           {arquivos.length === 0 ? (
             <p className="mt-2 text-sm text-zinc-500">Nenhum arquivo anexado.</p>
@@ -198,7 +183,7 @@ export default async function LicitacaoDetailPage({
         </section>
 
         {temTotal && (
-          <section className="rounded-lg border border-zinc-200 bg-white p-6">
+          <section className="ds-card p-6">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h2 className="text-sm font-semibold text-zinc-900">
@@ -427,7 +412,7 @@ export default async function LicitacaoDetailPage({
           </section>
         )}
 
-        <section className="rounded-lg border border-zinc-200 bg-white p-6 text-xs text-zinc-500">
+        <section className="ds-card p-6 text-xs text-zinc-500">
           <h2 className="mb-2 text-sm font-semibold text-zinc-900">Custos da extração</h2>
           {ultimaExtracao?.custo_usd != null ? (
             <p>
@@ -440,13 +425,12 @@ export default async function LicitacaoDetailPage({
             <p>Nenhuma extração concluída ainda.</p>
           )}
         </section>
-      </main>
 
       {/* Widget flutuante de suporte — fica fixo no canto direito em todas
           as telas da licitação. Analisa automaticamente ao abrir + permite
           auto-fix em 1-click pros padrões conhecidos. */}
       <FloatingClaudio licitacaoId={licitacao.id} />
-    </div>
+    </AppShell>
   );
 }
 

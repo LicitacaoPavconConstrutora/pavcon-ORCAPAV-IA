@@ -1,5 +1,14 @@
 import type { Metadata } from 'next';
+import { Plus_Jakarta_Sans } from 'next/font/google';
 import './globals.css';
+
+// Design System SGQ Pavcon: Plus Jakarta Sans em tudo, pesos 300 a 900.
+const jakarta = Plus_Jakarta_Sans({
+  subsets: ['latin'],
+  weight: ['300', '400', '500', '600', '700', '800'],
+  variable: '--font-jakarta',
+  display: 'swap',
+});
 
 export const metadata: Metadata = {
   title: 'OrçaPav AI',
@@ -10,8 +19,8 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="pt-BR">
-      <body className="bg-zinc-50 text-zinc-900 antialiased">{children}</body>
+    <html lang="pt-BR" className={jakarta.variable}>
+      <body className="text-zinc-900 antialiased">{children}</body>
     </html>
   );
 }

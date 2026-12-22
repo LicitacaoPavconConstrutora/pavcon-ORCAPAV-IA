@@ -468,7 +468,7 @@ export function ExtractionPanel({
   }
 
   return (
-    <section className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6">
+    <section className="ds-card space-y-4 p-6">
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-semibold text-zinc-900">Extração do orçamento</h2>
         {ultimaExtracao && (
@@ -543,7 +543,7 @@ export function ExtractionPanel({
               <button
                 onClick={handleClassificar}
                 disabled={isPending || cortando}
-                className="shrink-0 rounded-md bg-pavcon-navy px-4 py-2 text-xs font-semibold text-white hover:bg-pavcon-navy-dark disabled:opacity-50"
+                className="ds-btn ds-btn-p ds-btn-sm shrink-0"
               >
                 {isPending && !cortando ? 'Analisando…' : 'Analisar páginas'}
               </button>
@@ -744,7 +744,7 @@ export function ExtractionPanel({
           <button
             onClick={handleReset}
             disabled={isPending}
-            className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-50"
+            className="ds-btn ds-btn-s"
           >
             Voltar pra rascunho
           </button>
@@ -782,7 +782,7 @@ export function ExtractionPanel({
           <button
             onClick={handleCadastrar}
             disabled={isPending}
-            className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            className="ds-btn ds-btn-p"
           >
             {isPending ? 'Cadastrando…' : 'Cadastrar composições próprias'}
           </button>
@@ -856,14 +856,14 @@ export function ExtractionPanel({
               <button
                 onClick={handleCadastrarOrcamentoCompleto}
                 disabled={isPending}
-                className="rounded-md bg-purple-600 px-4 py-2 text-sm font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+                className="ds-btn ds-btn-p"
               >
                 {isPending ? 'Cadastrando…' : '🚀 Cadastrar tudo no Orçafascio'}
               </button>
               <button
                 onClick={handleResetOrcafascio}
                 disabled={isPending}
-                className="rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                className="ds-btn ds-btn-s ds-btn-sm"
                 title="Limpa IDs MyBase + sessão web + volta status pra criando_composicoes_edital (Passo 1)"
               >
                 ↺ Resetar Orçafascio
@@ -941,7 +941,7 @@ export function ExtractionPanel({
             <button
               onClick={handleResetOrcafascio}
               disabled={isPending}
-              className="rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              className="ds-btn ds-btn-s ds-btn-sm"
               title="Refaz Passo 1 + 2 do zero"
             >
               {isPending ? 'Resetando…' : '↺ Resetar Orçafascio'}
