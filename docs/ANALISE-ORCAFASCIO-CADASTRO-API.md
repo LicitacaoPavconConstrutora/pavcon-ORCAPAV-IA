@@ -336,3 +336,31 @@ com o arquivo no campo `arquivo` (`.xls`/`.xlsx`). Modelo oficial em
 `/documents/modelo_analitico.xlsx` ("Modelo Importador Analitico.xlsx"): importa
 composições analíticas com preço unitário direto no orçamento. Caminho alternativo
 ao `new_items` a avaliar (colunas do modelo ainda não lidas).
+
+## Adendo 22/12/2026 (noite) — causa dos orçamentos vazios
+
+**Todo lote com composição própria enviada como `base=MYBASE` é descartado inteiro; o
+mesmo lote sem elas entra.** Evidências (todas lidas no Orçafascio):
+
+| Orçamento | Composição própria no lote | Resultado (`lista_de_itens`) |
+|---|---|---|
+| 6abd00a8 (30/09) e 6ab2deaa (22/09) | sim | entraram, gravadas como `"base":"Emp"` |
+| 6b292dd3 (21/12 13h47) | não (49 SINAPI) | entrou |
+| 6b297b51 "teste", 6b2991ab Simplício, 6b2a9536 Várzea | sim | vazios |
+| 6b2acabf Jaguaribe | 1º lote com próprias, reenvio sem elas, próprias uma a uma | 274 composições e 27 etapas, **nenhuma própria**: entrou só o reenvio |
+
+Nenhum cadastro com composição própria entre 30/09 e 21/12 — a mudança do lado do
+Orçafascio aconteceu nesse intervalo (o POST de itens passou a ser assíncrono, motor "apollo").
+
+Como a tela envia uma composição própria (código dos assets públicos):
+- `search_items.js`: ao clicar no resultado da busca, grava `data-base = valor['base']`
+  (= `"Emp"`), `data-public_banco_id = valor['banco_id']` (= `""`), `data-code = codigo`.
+- `add_item.js` (`SaveNemItem_post`): `POST /v2023/bud/budgets/{id}/items/` com
+  `process_id` e `new_items[i]{kind, itemization, base, base_id, public_banco_id, code, qty}`.
+- `autocompletar.json?banco=Emp&filtro=25FBB0_C1151` acha a composição da Várzea
+  (`{"id":"6b2a9531…","base":"Emp","banco_id":"",…,"pr_unitario":"191,05"}`);
+  com `banco=MYBASE` devolve `[]`.
+
+O OrçaPav mandava `base=MYBASE`, `public_banco_id=<id da composição>` e nenhum
+`process_id`. Corrigido para `base=Emp`, `public_banco_id=""` e `process_id` por envio
+(igual à tela). Falta confirmar num cadastro real.

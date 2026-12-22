@@ -45,11 +45,11 @@ export interface BudgetItemPhase {
 export interface BudgetItemComposition {
   kind: 'composition';
   itemization: string;
-  /** Banco fonte: SINAPI | SBC | SICRO | ORSE | SEINFRA | MYBASE */
+  /** Banco fonte: SINAPI | SBC | SICRO3 | ORSE | SEINFRA | Emp (composição própria) */
   base: string;
   /** UUID gerado client-side (v4) */
   base_id: string;
-  /** ID público da MyBase (quando base=MYBASE) */
+  /** banco_id devolvido pela busca do Orçafascio; vazio para SINAPI e para Emp. */
   public_banco_id?: string;
   /** Código no banco (ex.: 88316 SINAPI, EDIT.PICOS.1.1 MyBase) */
   code: string;
@@ -551,7 +551,9 @@ export async function addItemsBatch(
   items: BudgetItem[],
 ): Promise<void> {
   if (items.length === 0) return;
-  const data: Record<string, string> = {};
+  // Mesmo formato da tela (add_item.js → SaveNemItem_post): um process_id por
+  // envio, que o Orçafascio usa para devolver o resultado da fila.
+  const data: Record<string, string> = { process_id: uuidv4() };
   items.forEach((it, idx) => {
     const p = `new_items[${idx}]`;
     data[`${p}[kind]`] = it.kind;
@@ -879,7 +881,14 @@ export function uuidv4(): string {
 export function fonteToBase(fonte: string | null | undefined): string {
   if (!fonte) return 'OUTRA';
   const f = fonte.toUpperCase().trim();
-  if (f === 'PROPRIA') return 'MYBASE';
+  // Composição própria: no orçamento a base se chama "Emp" (exibida como
+  // "Próprio"). É o valor que a tela do Orçafascio envia (search_items.js grava
+  // data-base = base devolvida pelo autocompletar, que é "Emp"); com
+  // banco=MYBASE a busca devolve vazio. Até set/2026 o servidor aceitava
+  // "MYBASE"; desde então todo lote com MYBASE é descartado inteiro
+  // (VARZEA BRANCA, "teste", Simplício, Jaguaribe — conferido em 22/12/2026).
+  // Atenção: na API paga (REST /base/mybase) o nome continua MYBASE.
+  if (f === 'PROPRIA') return 'Emp';
   // SICRO sem versão → SICRO3 (versão atual). SICRO antigo (sem 3) retorna
   // codes 500 silenciosos quando inexistente no SICRO3 atual.
   if (f === 'SICRO' || f === 'SICRO3') return 'SICRO3';
