@@ -39,9 +39,11 @@ import { type BlocoResultado, consolidarBlocos, stripCodeFences } from './consol
 type Admin = ReturnType<typeof getServiceRoleClient>;
 
 const GEMINI_MODEL = Deno.env.get('GEMINI_EXTRACAO_MODEL') ?? 'gemini-2.5-pro';
-// O modelo Claude antigo (claude-sonnet-4-5-20250929) foi aposentado e
-// devolvia 404. Configurável por variável para não depender de redeploy.
-const CLAUDE_MODEL = Deno.env.get('CLAUDE_EXTRACAO_MODEL') ?? 'claude-sonnet-5';
+// Claude Sonnet 5.5 (mesma escolha do main, commit 880c37a): o Sonnet 4.5
+// (claude-sonnet-4-5-20250929) foi aposentado em 30/11/2026 e devolvia 404.
+// Configurável por variável para não depender de redeploy. Sem temperature:
+// o Sonnet 5.5 recusa o parâmetro com 400.
+const CLAUDE_MODEL = Deno.env.get('CLAUDE_EXTRACAO_MODEL') ?? 'claude-sonnet-5-5';
 
 const PAGINAS_POR_BLOCO = Number(Deno.env.get('EXTRACAO_PAGINAS_POR_BLOCO') ?? 6);
 const TRABALHADORES = 3;
@@ -193,7 +195,6 @@ async function processarBloco(ctx: Contexto, bloco: Bloco, nomesArquivos: Map<st
         { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdfB64 } },
       ],
       maxTokens: CLAUDE_MAX_TOKENS,
-      temperature: 0.1,
       admin,
       callerUserId: ctx.usuarioId,
       licitacaoId: ctx.licitacaoId,
