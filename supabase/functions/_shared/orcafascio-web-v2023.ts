@@ -777,27 +777,30 @@ export async function verificarBudgetAbre(
   return { ok: false, url_final: null, passos, motivo: ultimoMotivo };
 }
 
-export interface ConteudoBudget {
-  /** true = o Orçafascio respondeu e o orçamento não tem nenhuma composição. */
-  vazio: boolean | null;
-  /** Tipos de insumo presentes (vazio quando não há composição). */
-  tipos_insumo: number[];
-  /** Etapas com subníveis que o relatório enxerga. */
-  etapas: string[];
+export interface ItensBudget {
+  /** null = não consegui ler (rede, sessão, formato). */
+  ok: boolean;
+  etapas: number;
+  composicoes: number;
+  /** Total com BDI que o próprio Orçafascio calculou. */
+  total_com_bdi: number | null;
   motivo?: string;
 }
 
 /**
- * Lê o conteúdo real do orçamento. A página /orc/orcamentos/{id} não traz os
- * itens no HTML (a tela carrega depois, por script), então não serve para
- * saber se o lote de itens entrou. O endpoint que a própria tela usa para os
- * relatórios devolve os tipos de insumo presentes: lista vazia = orçamento
- * sem nenhuma composição. Conferido em 22/12/2026: orçamento com itens →
- * [14,4,3]; orçamentos que ficaram vazios → [].
+ * Lê a árvore de itens do orçamento pelo mesmo endpoint que a tela do
+ * Orçafascio usa para montar a planilha (main.js → LoadBudget):
+ * GET /orc/orcamentos/lista_de_itens?id={id}. Orçamento vazio vem com
+ * "items": {}; os itens têm kind (phase|composition|…) e filhos em "items".
+ * Conferido em 22/12/2026: VARZEA BRANCA TESTE e Simplício Mendes vazios
+ * (675 bytes), orçamento cheio com 91 KB de árvore.
+ *
+ * Não usar get_report_data para isso: devolveu tipos de insumo para um
+ * orçamento sem nenhum item.
  */
-export async function lerConteudoBudget(ctx: OpContext, budgetId: string): Promise<ConteudoBudget> {
+export async function lerItensBudget(ctx: OpContext, budgetId: string): Promise<ItensBudget> {
   try {
-    const resp = await fetch(`${BASE}/v2023/orc/orcamentos/${budgetId}/get_report_data`, {
+    const resp = await fetch(`${BASE}/orc/orcamentos/lista_de_itens?id=${encodeURIComponent(budgetId)}`, {
       method: 'GET',
       headers: {
         Cookie: ctx.session.cookie_header,
@@ -809,20 +812,56 @@ export async function lerConteudoBudget(ctx: OpContext, budgetId: string): Promi
     });
     const texto = await resp.text();
     if (resp.status !== 200) {
-      return { vazio: null, tipos_insumo: [], etapas: [], motivo: `get_report_data respondeu ${resp.status}` };
+      return { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: `lista_de_itens respondeu ${resp.status}` };
     }
-    const json = JSON.parse(texto) as { report_data?: { resource_types?: unknown; levels_of_phases?: unknown } };
-    const tipos = Array.isArray(json.report_data?.resource_types)
-      ? (json.report_data!.resource_types as unknown[]).map(Number).filter((n) => Number.isFinite(n))
-      : null;
-    const etapas = Array.isArray(json.report_data?.levels_of_phases)
-      ? (json.report_data!.levels_of_phases as unknown[]).map(String)
-      : [];
-    if (tipos == null) return { vazio: null, tipos_insumo: [], etapas, motivo: 'resposta sem resource_types' };
-    return { vazio: tipos.length === 0, tipos_insumo: tipos, etapas };
+    type No = { kind?: string; items?: Record<string, No> };
+    const json = JSON.parse(texto) as { items?: Record<string, No>; prices?: { price_plus_bdi?: string } };
+    if (json.items == null || typeof json.items !== 'object') {
+      return { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: 'resposta sem a árvore de itens' };
+    }
+    let etapas = 0;
+    let composicoes = 0;
+    const visitar = (nos: Record<string, No>) => {
+      for (const no of Object.values(nos)) {
+        if (no.kind === 'phase') etapas++;
+        else if (no.kind === 'composition' || no.kind === 'resource') composicoes++;
+        if (no.items && typeof no.items === 'object') visitar(no.items);
+      }
+    };
+    visitar(json.items);
+    const total = Number(json.prices?.price_plus_bdi);
+    return { ok: true, etapas, composicoes, total_com_bdi: Number.isFinite(total) ? total : null };
   } catch (e) {
-    return { vazio: null, tipos_insumo: [], etapas: [], motivo: e instanceof Error ? e.message.slice(0, 150) : String(e) };
+    return { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: e instanceof Error ? e.message.slice(0, 150) : String(e) };
   }
+}
+
+/**
+ * O POST de itens só enfileira o lote (o Orçafascio processa depois e avisa a
+ * tela por websocket). Espera a contagem parar de mudar: retorna quando chega
+ * em `esperadas` composições, quando duas leituras seguidas com itens dão o
+ * mesmo número, ou no fim do prazo.
+ */
+export async function aguardarItensBudget(
+  ctx: OpContext,
+  budgetId: string,
+  esperadas: number,
+  prazoMs = 60_000,
+): Promise<ItensBudget> {
+  const inicio = Date.now();
+  let anterior: ItensBudget | null = null;
+  let atual: ItensBudget = { ok: false, etapas: 0, composicoes: 0, total_com_bdi: null, motivo: 'sem leitura' };
+  while (Date.now() - inicio < prazoMs) {
+    await new Promise((r) => setTimeout(r, 5000));
+    atual = await lerItensBudget(ctx, budgetId);
+    if (atual.ok && atual.composicoes >= esperadas) return atual;
+    if (
+      atual.ok && anterior?.ok && atual.composicoes > 0 &&
+      atual.composicoes === anterior.composicoes && atual.etapas === anterior.etapas
+    ) return atual;
+    anterior = atual;
+  }
+  return atual;
 }
 
 /** Gera UUID v4 — usado pra preencher base_id de itens novos */

@@ -17,8 +17,9 @@ export const metadata = { title: 'Orçamento — OrçaPav AI' };
 export const dynamic = 'force-dynamic'; // sempre fresh, refletir estados em transição
 // Server actions desta página (importar JSON manual, cadastrar Orçafascio) fazem
 // múltiplos round-trips ao Supabase. Sem isso, action pesada estoura os 10s
-// default do Vercel Hobby e o spinner fica eterno no cliente.
-export const maxDuration = 60;
+// default do Vercel Hobby e o spinner fica eterno no cliente. O cadastro
+// confere os itens no Orçafascio esperando a fila dele (até ~2,5 min).
+export const maxDuration = 300;
 
 export default async function LicitacaoDetailPage({
   params,

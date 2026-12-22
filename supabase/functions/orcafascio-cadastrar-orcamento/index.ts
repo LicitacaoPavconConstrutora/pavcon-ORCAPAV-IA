@@ -48,7 +48,8 @@ import {
   createBudget,
   createContext,
   fonteToBase,
-  lerConteudoBudget,
+  aguardarItensBudget,
+  type ItensBudget,
   OrcafascioV2023Error,
   updateBases,
   type ResultadoBases,
@@ -347,6 +348,38 @@ Deno.serve(async (req: Request) => {
     }
     if (!comps || comps.length === 0) {
       return errorResponse(422, 'Nenhuma composição extraída pra cadastrar.');
+    }
+
+    // Itemização que o Orçafascio aceita: só números e pontos (validate.js da
+    // tela). Planilhas com vários lotes que recomeçam a numeração chegam da
+    // extração como "1.1#2"; mandar isso faz o Orçafascio descartar o lote
+    // inteiro sem avisar (Simplício Mendes, 21/12). Barra antes de criar o
+    // orçamento, com a lista do que corrigir.
+    {
+      const linhas = comps.filter((c) => c.tipo_linha === 'grupo' || c.tipo_linha === 'servico');
+      const invalidos = linhas.filter((c) => !/^\d+(\.\d+)*$/.test(String(c.item_codigo ?? '').trim()));
+      const contagem = new Map<string, number>();
+      for (const c of linhas) contagem.set(String(c.item_codigo), (contagem.get(String(c.item_codigo)) ?? 0) + 1);
+      const repetidos = [...contagem.entries()].filter(([, n]) => n > 1).map(([k]) => k);
+      if (invalidos.length > 0 || repetidos.length > 0) {
+        const partes: string[] = [];
+        if (invalidos.length > 0) {
+          partes.push(
+            `${invalidos.length} item(ns) com numeração que o Orçafascio não aceita (só números e pontos): ` +
+              invalidos.slice(0, 8).map((c) => c.item_codigo).join(', ') + (invalidos.length > 8 ? '…' : ''),
+          );
+        }
+        if (repetidos.length > 0) {
+          partes.push(`numeração repetida: ${repetidos.slice(0, 8).join(', ')}${repetidos.length > 8 ? '…' : ''}`);
+        }
+        return errorResponse(
+          422,
+          'Nada foi enviado ao Orçafascio: ' + partes.join('; ') + '. ' +
+            'Isso acontece em planilhas com vários lotes que recomeçam a numeração. ' +
+            'Na revisão da extração, numere cada lote com um prefixo (ex.: lote 2 → 2.1, 2.1.1…) e cadastre de novo.',
+          { invalidos: invalidos.map((c) => c.item_codigo), repetidos },
+        );
+      }
     }
 
     // ---- 2) Transição: criando_orcamento_base --------------------------------
@@ -851,15 +884,10 @@ Deno.serve(async (req: Request) => {
       });
       const location = verifyResp.headers.get('location') ?? '';
       if (verifyResp.status === 200) {
-        const html = await verifyResp.text();
-        // Tela de orçamento sem nenhum item. O POST de itens responde
-        // {"reload": false} com 200 tanto quando grava quanto quando descarta
-        // o lote — a única prova é a página do orçamento.
-        if (/Comece a preencher seu Or[çc]amento/i.test(html)) {
-          orcamentoVazio = true;
-        } else {
-          orcamentoVerificado = true;
-        }
+        // A página abre; o conteúdo é conferido em 8.6 (a página não traz os
+        // itens no HTML, então não serve para saber se o lote entrou).
+        await verifyResp.body?.cancel();
+        orcamentoVerificado = true;
       } else if (verifyResp.status === 302 || verifyResp.status === 303) {
         if (location.includes('/login')) {
           warnings.push('Verificação pós-cadastro: sessão expirou. Recarregue e tente abrir o orçamento manualmente.');
@@ -877,28 +905,30 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---- 8.6) Conteúdo real do orçamento ------------------------------------
-    // A página do orçamento não traz os itens (a tela carrega por script), e o
-    // POST de itens responde {"reload": false} com 200 tanto quando grava
-    // quanto quando descarta o lote inteiro. VARZEA BRANCA TESTE (22/12) e
-    // "teste" (21/12) ficaram vazios assim e foram marcados como concluídos.
-    // get_report_data diz se há composição no orçamento.
-    const temComposicao = items.some((it) => it.kind === 'composition');
+    // O POST de itens só enfileira o lote e responde {"reload": false} com 200
+    // tanto quando grava quanto quando o lote é descartado; a página do
+    // orçamento não traz os itens no HTML. VARZEA BRANCA TESTE (22/12),
+    // "teste" e Simplício Mendes (21/12) ficaram vazios e foram marcados como
+    // concluídos. A conferência conta as composições na árvore que a própria
+    // tela do Orçafascio usa (lista_de_itens), esperando a fila processar.
+    const enviadas = items.filter((it) => it.kind === 'composition').length;
     const envioIsolado: string[] = [];
     let reenviouSemSuspeitos = false;
-    if (temComposicao) {
-      let conteudo = await lerConteudoBudget(ctx, budget_id);
-      if (conteudo.vazio === true && conteudo.etapas.length === 0) {
-        // Lote descartado inteiro. Um item que o Orçafascio não aceita derruba
-        // todos. Suspeitos: composições próprias (MyBase) criadas segundos
-        // antes e itens com quantidade zero. Reenvia sem eles no MESMO
-        // orçamento (está vazio, não duplica nada) e depois manda cada
-        // suspeito sozinho, para que um item ruim só derrube a si mesmo.
+    let confirmados: ItensBudget | null = null;
+    if (enviadas > 0) {
+      let itens = await aguardarItensBudget(ctx, budget_id, enviadas, 60_000);
+      if (itens.ok && itens.composicoes === 0 && itens.etapas === 0) {
+        // Lote descartado inteiro. Suspeitos: composições próprias (MyBase)
+        // criadas segundos antes e itens com quantidade zero. Reenvia sem eles
+        // no MESMO orçamento (confirmado vazio, não duplica) e depois manda
+        // cada suspeito sozinho, para que um item ruim só derrube a si mesmo.
         const suspeito = (it: BudgetItem) =>
           it.kind === 'composition' && (it.base === 'MYBASE' || !(Number(it.qty) > 0));
         const seguros = items.filter((it) => !suspeito(it));
         const suspeitos = items.filter(suspeito);
         warnings.push(`⚠ O Orçafascio descartou o lote de ${items.length} itens sem avisar.`);
-        if (suspeitos.length > 0 && seguros.some((it) => it.kind === 'composition')) {
+        const segurasComp = seguros.filter((it) => it.kind === 'composition').length;
+        if (suspeitos.length > 0 && segurasComp > 0) {
           reenviouSemSuspeitos = true;
           warnings.push(
             `Reenviado sem ${suspeitos.length} item(ns) suspeito(s) (composições próprias e quantidade zero).`,
@@ -906,9 +936,8 @@ Deno.serve(async (req: Request) => {
           for (let i = 0; i < seguros.length; i += 300) {
             await addItemsBatch(ctx, budget_id, seguros.slice(i, i + 300));
           }
-          await new Promise((r) => setTimeout(r, 2500));
-          conteudo = await lerConteudoBudget(ctx, budget_id);
-          if (conteudo.vazio === false) {
+          itens = await aguardarItensBudget(ctx, budget_id, segurasComp, 60_000);
+          if (itens.ok && itens.composicoes > 0) {
             for (const it of suspeitos) {
               try {
                 await addItemsBatch(ctx, budget_id, [it]);
@@ -918,6 +947,7 @@ Deno.serve(async (req: Request) => {
                 warnings.push(`Item ${it.itemization} recusado: ${e instanceof Error ? e.message.slice(0, 120) : String(e)}`);
               }
             }
+            itens = await aguardarItensBudget(ctx, budget_id, enviadas, 30_000);
             warnings.push(
               `⚠ O lote completo foi recusado; entrou sem os itens suspeitos. Estes foram enviados um a um ` +
                 `e PRECISAM ser conferidos no Orçafascio: ${envioIsolado.join('; ')}.`,
@@ -925,14 +955,23 @@ Deno.serve(async (req: Request) => {
           }
         }
       }
-      if (conteudo.vazio === true) {
+      if (!itens.ok) {
+        orcamentoVerificado = false;
+        warnings.push(`Não consegui conferir os itens do orçamento (${itens.motivo ?? 'sem resposta'}). Abra e confira.`);
+      } else if (itens.composicoes === 0) {
         orcamentoVazio = true;
         orcamentoVerificado = false;
-      } else if (conteudo.vazio === false) {
-        orcamentoVerificado = true;
       } else {
-        orcamentoVerificado = false;
-        warnings.push(`Não consegui conferir o conteúdo do orçamento (${conteudo.motivo ?? 'sem resposta'}). Abra e confira.`);
+        confirmados = itens;
+        if (itens.composicoes < enviadas) {
+          orcamentoVerificado = false;
+          warnings.unshift(
+            `⚠ ORÇAMENTO INCOMPLETO: só ${itens.composicoes} de ${enviadas} composições entraram no Orçafascio ` +
+              `(${itens.etapas} etapas). Confira o que falta antes de gerar a proposta.`,
+          );
+        } else {
+          orcamentoVerificado = true;
+        }
       }
     }
 
@@ -1002,6 +1041,9 @@ Deno.serve(async (req: Request) => {
         bancos_configurados: bancos.map((b) => `${b.nome} ${b.estado ?? ''} ${b.data}`.trim()),
         warnings: [...warningsPasso1, ...warningsPasso2Prefixed],
         orcamento_verificado: orcamentoVerificado,
+        composicoes_confirmadas: confirmados?.composicoes ?? null,
+        etapas_confirmadas: confirmados?.etapas ?? null,
+        total_orcafascio_com_bdi: confirmados?.total_com_bdi ?? null,
       };
       await admin
         .from('licitacoes')
