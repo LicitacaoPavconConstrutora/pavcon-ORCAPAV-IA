@@ -298,3 +298,41 @@ Para separar as hipóteses sem adivinhar: em um orçamento de teste, enviar lote
   Os digests mudam a cada deploy do Orçafascio.
 - Não foi possível ler: o formulário da importação Excel/PDF, `ajustar_valor_passo_1` e as páginas `/banco/*`.
 - A função `jquery_post_real_time` (cabeçalhos exatos do POST da UI) não foi localizada: não está em `application.js`, nem em `main`/`add_item`.
+
+## Adendo 22/12/2026 (noite) — telas lidas com a inspeção ampliada
+
+### Ajustar valor (base da proposta readequada) — CONFIRMADO
+`GET /v2023/orc/orcamentos/{id}/ajustar_valor_passo_1` mostra o formulário que envia
+`POST /v2023/orc/orcamentos/{id}/ajustar_valor_passo_2` com:
+
+| Campo | Valores | Significado |
+|---|---|---|
+| `type` | `1` | Preços e coeficientes (ajuste linear): preços de todos os insumos exceto mão de obra + coeficientes de MO |
+| | `2` | Somente coeficientes (ajuste linear) |
+| | `3` (padrão) | **Somente preços**: preços de todos os insumos, **exceto mão de obra** (Acórdão 938/2014 TCU) |
+| | `4` | Ajuste RDC: preços de todos os insumos, incluindo mão de obra |
+| `report_pct` | `true` (padrão) / `false` | ajustar em porcentagem / em valor absoluto (R$) |
+| `final_price` | ex.: `1.975.068,36` | novo valor final, **formato brasileiro** (campo com máscara `mask-preco`) |
+| `discount` | `true` (padrão) / `false` | descontar / acrescentar X% |
+| `pct` | ex.: `10,00` | porcentagem |
+
+O tipo 3 é exatamente a regra da proposta readequada da Pavcon (desconto não incide
+sobre a mão de obra).
+
+**Divergência com o OrçaPav:** `_shared/orcafascio-web-v2023.ts` (ajustarValor /
+ajustarValorEstrito) envia só `final_price`, em formato `1975068.36`. Com o padrão
+`report_pct=true`, o Orçafascio trabalha em porcentagem e o valor final enviado pode
+ser ignorado ou lido errado (ponto como separador de milhar). Provável causa dos
+"orçamentos corrompidos" no ajuste automático citados no código.
+Recomendação: enviar `type=3`, `report_pct=true`, `discount=true`, `pct=<desconto
+em formato brasileiro>`, ou `report_pct=false` + `final_price` em formato brasileiro.
+Ainda não confirmado: se o passo 2 aplica direto ou mostra uma prévia que exige mais
+um envio (o passo 2 é POST e não pode ser lido pela inspeção).
+
+### Importar planilha — CONFIRMADO
+`GET /v2023/orc/orcamentos/{id}/excel_imports/new` ("Importar composições analíticas"):
+formulário multipart `POST /v2023/orc/orcamentos/{id}/excel_imports?importar_analitico=true`
+com o arquivo no campo `arquivo` (`.xls`/`.xlsx`). Modelo oficial em
+`/documents/modelo_analitico.xlsx` ("Modelo Importador Analitico.xlsx"): importa
+composições analíticas com preço unitário direto no orçamento. Caminho alternativo
+ao `new_items` a avaliar (colunas do modelo ainda não lidas).

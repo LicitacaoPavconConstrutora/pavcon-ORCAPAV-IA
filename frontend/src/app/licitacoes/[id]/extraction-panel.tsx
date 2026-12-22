@@ -664,7 +664,7 @@ export function ExtractionPanel({
                 🤖 Claude API (automático)
               </p>
               <p className="mt-1 text-xs text-zinc-600">
-                Roda a Edge Function chamando Claude Sonnet 4.5. ~3–6 min, melhor pra
+                Roda a Edge Function chamando Claude Sonnet 5.5. ~3–6 min, melhor pra
                 planilhas complexas que truncam no Gemini. ~$2/edital.
               </p>
             </button>
