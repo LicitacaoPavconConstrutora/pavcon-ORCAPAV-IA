@@ -33,7 +33,9 @@ test('repetição na virada de bloco é removida; numeração que reinicia é pr
     { arquivo_ordem: 1, pagina_inicio: 3, pagina_fim: 4, itens: [svc('1.2', 20), svc('1.3', 30)] },
     { arquivo_ordem: 1, pagina_inicio: 9, pagina_fim: 9, itens: [svc('1.1', 99, { descricao: 'Outra etapa' })] },
   ]);
-  assert.deepEqual(r.itens.map((i) => i.item_codigo), ['1.1', '1.2', '1.3', '1.1#2']);
+  // a numeração reinicia com conteúdo diferente: dois lotes, numeração continua única
+  assert.deepEqual(r.itens.map((i) => i.item_codigo), ['1', '1.1.1', '1.1.2', '1.1.3', '2', '2.1.1']);
+  assert.equal(r.validacao.total_servicos, 159);
   assert.equal(r.validacao.itens_duplicados_removidos, 1);
 });
 
