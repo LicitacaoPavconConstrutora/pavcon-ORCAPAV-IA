@@ -4,6 +4,7 @@
 
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 import { logIntegration } from './audit.ts';
+import { definirCampo, lerFormulario, lerPrecoBR, precoBR } from './formulario-html.ts';
 import type { OrcafascioWebSession } from './orcafascio-web.ts';
 
 const BASE = 'https://app.orcafascio.com';
@@ -691,36 +692,149 @@ async function postFormCru(
   return { status: response.status, location, texto };
 }
 
+export interface PassoAjuste {
+  passo: number;
+  action: string;
+  status: number;
+  location: string | null;
+  campos: string[];
+  botoes: string[];
+  titulo: string | null;
+}
+
+export interface ResultadoAjuste extends RespostaForm {
+  passos: PassoAjuste[];
+  total_antes: number | null;
+  total_depois: number | null;
+}
+
+async function getCru(ctx: OpContext, path: string): Promise<RespostaForm> {
+  const url = path.startsWith('http') ? path : `${BASE}${path}`;
+  const r = await fetch(url, {
+    method: 'GET',
+    headers: { Cookie: ctx.session.cookie_header, 'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)', Accept: 'text/html,application/xhtml+xml' },
+    redirect: 'manual',
+  });
+  return { status: r.status, location: r.headers.get('location'), texto: await r.text() };
+}
+
+/** POST com os pares exatos do formulário (o token e o utf8 já vêm nele). */
+async function postCampos(ctx: OpContext, path: string, campos: [string, string][], rotulo: string, extra: Record<string, unknown>): Promise<RespostaForm> {
+  const url = path.startsWith('http') ? path : `${BASE}${path}`;
+  const inicio = Date.now();
+  const corpo = new URLSearchParams();
+  for (const [k, v] of campos) corpo.append(k, v);
+  if (!campos.some(([k]) => k === 'authenticity_token')) corpo.append('authenticity_token', ctx.csrfToken);
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Cookie: ctx.session.cookie_header,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Accept: 'text/html,application/xhtml+xml',
+      Origin: BASE,
+      Referer: url,
+      'User-Agent': 'pavcon-licitacoes/0.1 (Edge Function)',
+    },
+    body: corpo.toString(),
+    redirect: 'manual',
+  });
+  const texto = await r.text();
+  const location = r.headers.get('location');
+  await logIntegration(ctx.admin, {
+    user_id: ctx.callerUserId,
+    licitacao_id: ctx.licitacaoId ?? null,
+    provider: 'orcafascio',
+    endpoint: url,
+    metodo_http: 'POST',
+    request_payload: { operacao: rotulo, campos: campos.filter(([k]) => k !== 'authenticity_token'), ...extra },
+    response_status: r.status,
+    response_payload: { location, titulo: tituloPasso(texto), alerta: alertaPagina(texto), raw: texto.slice(0, 300) },
+    duracao_ms: Date.now() - inicio,
+    trace_id: ctx.traceId ?? null,
+  });
+  return { status: r.status, location, texto };
+}
+
+const tituloPasso = (html: string) =>
+  html.match(/<a class="selected"><span class="h2">([^<]+)<\/span><span class="label">([^<]+)</)?.slice(1).join(' — ') ??
+    html.match(/<h4>([^<]{3,120})<\/h4>/)?.[1] ?? null;
+const alertaPagina = (html: string) =>
+  html.match(/class="[^"]*(?:alert|error|notice)[^"]*"[^>]*>([\s\S]{0,300}?)<\//)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() ?? null;
+const totalDaPagina = (html: string) => {
+  const m = html.match(/id="total"[^>]*>([^<]+)</);
+  return m ? lerPrecoBR(m[1]) : null;
+};
+
 /**
- * "Ajustar valor" com checagem estrita. O Rails do Orçafascio responde 302
- * quando o ajuste é aplicado; 200 com HTML significa que ele devolveu o
- * formulário (ajuste NÃO aplicado), e 302 para /login é sessão expirada.
- * Lança erro em qualquer caso diferente do 302 de sucesso.
+ * "Ajustar valor" do Orçafascio feito como o navegador faz (23/12/2026).
+ *
+ * A tela é um ASSISTENTE de 5 passos — 1 opções, 2 seleção da mão de obra,
+ * 3 prévia, 4 salvar ajuste, 5 ajuste fino — e o botão do passo 1 é
+ * "Próximo >>". Antes o OrçaPav mandava um POST só para o passo 2 com
+ * final_price "1975068.36" e tratava isso como ajuste aplicado: o Orçafascio
+ * parava na seleção da mão de obra e nada era salvo ("às vezes funciona").
+ *
+ * Agora: abre o passo 1, escolhe "Somente Preços" (type=3 — não mexe na mão
+ * de obra, Acórdão 938/2014 TCU, regra da readequada Pavcon), "Valores
+ * absolutos" (report_pct=false) e o valor no formato da tela ("1.975.068,36");
+ * depois envia cada formulário que o Orçafascio devolver com as opções que ele
+ * já traz marcadas, como quem clica "Próximo" até o fim. Cada passo vai para o
+ * audit_log. No fim relê o total e exige que tenha mudado para perto do alvo.
  */
 export async function ajustarValorEstrito(
   ctx: OpContext,
   budgetId: string,
   valorFinal: number,
-): Promise<RespostaForm> {
-  const r = await postFormCru(
-    ctx,
-    `/v2023/orc/orcamentos/${budgetId}/ajustar_valor_passo_2`,
-    { final_price: valorFinal.toFixed(2) },
-    'ajustarValor',
-  );
-  const loc = r.location ?? '';
-  if ((r.status === 302 || r.status === 303) && !loc.includes('/login')) return r;
-  const motivo = loc.includes('/login')
-    ? 'sessão do Orçafascio expirou durante o ajuste'
-    : r.status === 200
-      ? 'o Orçafascio devolveu a página do formulário em vez de aplicar o ajuste'
-      : `o Orçafascio respondeu ${r.status}`;
-  throw new OrcafascioV2023Error(
-    r.status,
-    `Ajustar valor não foi aplicado: ${motivo}.`,
-    { location: r.location, trecho: r.texto.slice(0, 300) },
-    `/v2023/orc/orcamentos/${budgetId}/ajustar_valor_passo_2`,
-  );
+): Promise<ResultadoAjuste> {
+  const base = `/v2023/orc/orcamentos/${budgetId}`;
+  const erro = (status: number, msg: string, details: unknown) =>
+    new OrcafascioV2023Error(status, `Ajustar valor não foi aplicado: ${msg}.`, details, `${base}/ajustar_valor_passo_1`);
+
+  const p1 = await getCru(ctx, `${base}/ajustar_valor_passo_1`);
+  if (p1.status !== 200) {
+    throw erro(p1.status, (p1.location ?? '').includes('/login') ? 'sessão do Orçafascio expirou' : `o passo 1 respondeu ${p1.status}`, { location: p1.location });
+  }
+  const totalAntes = totalDaPagina(p1.texto);
+  let form = lerFormulario(p1.texto, 'ajustar_valor_passo');
+  if (!form) throw erro(200, 'o formulário do passo 1 não veio na página', { trecho: p1.texto.slice(0, 300) });
+  definirCampo(form, 'type', '3');
+  definirCampo(form, 'report_pct', 'false');
+  definirCampo(form, 'final_price', precoBR(valorFinal));
+  definirCampo(form, 'discount', totalAntes != null && valorFinal > totalAntes ? 'false' : 'true');
+  definirCampo(form, 'pct', '');
+
+  const passos: PassoAjuste[] = [];
+  let ultima: RespostaForm = p1;
+  let concluiu = false;
+  for (let passo = 2; passo <= 7 && form; passo++) {
+    const nomes = form.campos.map(([k]) => k).filter((k) => k !== 'authenticity_token' && k !== 'utf8');
+    let r = await postCampos(ctx, form.action, form.campos, `ajustarValor → ${form.action.split('/').pop()}`, { passo, botoes: form.botoes });
+    passos.push({ passo, action: form.action, status: r.status, location: r.location, campos: nomes, botoes: form.botoes, titulo: tituloPasso(r.texto) });
+    // segue redirecionamentos como o navegador
+    for (let salto = 0; salto < 4 && (r.status === 301 || r.status === 302 || r.status === 303) && r.location; salto++) {
+      if (r.location.includes('/login')) throw erro(r.status, 'sessão do Orçafascio expirou no meio do assistente', { passos });
+      if (!r.location.includes('ajustar_valor')) { concluiu = true; break; }
+      r = await getCru(ctx, r.location);
+    }
+    ultima = r;
+    if (concluiu) break;
+    if (r.status !== 200) throw erro(r.status, `o passo ${passo} respondeu ${r.status}`, { passos });
+    const proximo = lerFormulario(r.texto, 'ajustar_valor');
+    if (!proximo) { concluiu = true; break; } // saiu do assistente
+    if (proximo.action === form.action) {
+      throw erro(200, `o Orçafascio devolveu o mesmo passo (${alertaPagina(r.texto) ?? 'sem mensagem'})`, { passos });
+    }
+    form = proximo;
+  }
+  if (!concluiu) throw erro(ultima.status, 'o assistente não terminou em 6 passos', { passos });
+
+  const depois = await getCru(ctx, `${base}/ajustar_valor_passo_1`);
+  const totalDepois = depois.status === 200 ? totalDaPagina(depois.texto) : null;
+  const tolerancia = Math.max(1, valorFinal * 0.005);
+  if (totalDepois == null || Math.abs(totalDepois - valorFinal) > tolerancia) {
+    throw erro(200, `o total ficou em ${totalDepois == null ? '?' : precoBR(totalDepois)} (antes ${totalAntes == null ? '?' : precoBR(totalAntes)}, alvo ${precoBR(valorFinal)})`, { passos, total_antes: totalAntes, total_depois: totalDepois });
+  }
+  return { ...ultima, texto: ultima.texto.slice(0, 300), passos, total_antes: totalAntes, total_depois: totalDepois };
 }
 
 export interface VerificacaoBudget {
