@@ -224,7 +224,82 @@ export function separarCopiasDaPlanilha(itens: ItemFinal[], avisos: string[]): I
         `; ignoradas: ${descartes.join('; ')}.`,
     );
   }
-  return trechos.filter((t) => ficam.has(t)).flatMap((t) => t.itens);
+  return abrirSubOrcamentos(trechos.filter((t) => ficam.has(t)), avisos);
+}
+
+/**
+ * Orçamento com RESUMO + sub-orçamentos detalhados (TESTE BATALHA, 23/12/2026):
+ * o resumo tem "3.0 CONSTRUÇÃO DE QUADRA ESPORTIVA — 1 UN — R$ 455.773,53",
+ * e mais adiante vem a planilha da quadra, com numeração própria (1.0 a 10.0),
+ * somando exatamente R$ 455.773,53; dentro dela, "9.4 Construção de
+ * arquibancada — 2 UN × R$ 35.850,92", detalhada em outras páginas. Somar tudo
+ * contava cada valor duas vezes.
+ *
+ * Uma linha de serviço SEM código de composição cujo preço unitário é igual à
+ * soma de um trecho que vem depois dela é o cabeçalho desse sub-orçamento: vira
+ * grupo, e o trecho entra embaixo dela com a numeração encaixada (1.0 → 3.1,
+ * 1.1 → 3.1.1) e as quantidades multiplicadas pela quantidade da linha.
+ */
+function abrirSubOrcamentos(trechos: Trecho[], avisos: string[]): ItemFinal[] {
+  if (trechos.length <= 1) return trechos.flatMap((t) => t.itens);
+  const totalItem = (i: ItemFinal) =>
+    i.preco_total ?? (i.quantidade != null && i.preco_unitario_com_bdi != null ? i.quantidade * i.preco_unitario_com_bdi : 0);
+  const somas = trechos.map((t) =>
+    t.itens.filter((i) => i.tipo_linha === 'servico').reduce((s, i) => s + cents(totalItem(i)), 0));
+
+  const expansao = new Map<ItemFinal, { trecho: Trecho; mult: number }>();
+  const expandidos = new Set<Trecho>();
+  for (let ti = 1; ti < trechos.length; ti++) {
+    const soma = somas[ti];
+    if (soma <= 0) continue;
+    const tolerancia = Math.max(100, Math.round(soma * 0.005));
+    achou: for (let oi = 0; oi < ti; oi++) {
+      for (const it of trechos[oi].itens) {
+        if (it.tipo_linha !== 'servico' || it.codigo || expansao.has(it)) continue;
+        const q = it.quantidade != null && it.quantidade > 0 ? it.quantidade : 1;
+        const unit = it.preco_unitario_com_bdi ?? (it.preco_total != null ? it.preco_total / q : null);
+        if (unit == null) continue;
+        if (Math.abs(cents(unit) - soma) <= tolerancia) {
+          expansao.set(it, { trecho: trechos[ti], mult: q });
+          expandidos.add(trechos[ti]);
+          break achou;
+        }
+      }
+    }
+  }
+  if (expansao.size === 0) return trechos.flatMap((t) => t.itens);
+
+  // "1.0" (etapa escrita com .0) é a etapa 1: as linhas dela são 1.1, 1.2…
+  const normalizar = (c: string) => c.replace(/^(\d+)\.0$/, '$1');
+  const out: ItemFinal[] = [];
+  const emitir = (t: Trecho, prefixo: string | null, mult: number) => {
+    for (const it of t.itens) {
+      const original = it.item_codigo;
+      const codigo = prefixo ? `${prefixo}.${normalizar(original)}` : normalizar(original);
+      if (codigo !== original) it.metadata.item_codigo_original = original;
+      it.item_codigo = codigo;
+      it.item_nivel = nivelPorCodigo(codigo);
+      it.item_pai_codigo = paiPorCodigo(codigo);
+      if (mult !== 1) {
+        if (it.quantidade != null) it.quantidade = Math.round(it.quantidade * mult * 1e6) / 1e6;
+        if (it.preco_total != null) it.preco_total = Math.round(it.preco_total * mult * 100) / 100;
+        it.metadata.multiplicado_por = mult;
+      }
+      const exp = expansao.get(it);
+      out.push(it);
+      if (exp) {
+        it.tipo_linha = 'grupo';
+        it.metadata.sub_orcamento = `páginas ${exp.trecho.paginas} (× ${exp.mult})`;
+        avisos.push(
+          `Item ${codigo} "${(it.descricao ?? '').slice(0, 60)}" detalhado pelo sub-orçamento das páginas ` +
+            `${exp.trecho.paginas}` + (exp.mult !== 1 ? `, com as quantidades multiplicadas por ${exp.mult}` : '') + '.',
+        );
+        emitir(exp.trecho, codigo, mult * exp.mult);
+      }
+    }
+  };
+  for (const t of trechos) if (!expandidos.has(t)) emitir(t, null, 1);
+  return out;
 }
 
 export function consolidarBlocos(blocosEntrada: BlocoResultado[]): Consolidado {

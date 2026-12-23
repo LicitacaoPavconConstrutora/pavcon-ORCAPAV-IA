@@ -129,3 +129,32 @@ test('composição do SINAPI detalhada no anexo continua SINAPI; código própri
   assert.equal(b.fonte, 'PROPRIA');
   assert.equal(b.subitens.length, 1);
 });
+
+test('caso Batalha: resumo + sub-orçamentos detalhados viram uma árvore só, com multiplicador', () => {
+  const sv = (codigo, desc, qtd, pu, extra = {}) =>
+    ({ item_codigo: codigo, tipo: 'servico', descricao: desc, quantidade: qtd, preco_unitario_com_bdi: pu, preco_total: Math.round(qtd * pu * 100) / 100, ...extra });
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 6,
+      cabecalho: { bases_utilizadas: ['SINAPI'], valor_total_com_bdi: 1300 },
+      itens: [
+        // resumo
+        sv('1.0', 'PLACA DA OBRA', 1, 100, { codigo: 'COMPOSIÇÃO 01', fonte: 'PROPRIA' }),
+        sv('2.0', 'CONSTRUÇÃO DE QUADRA', 1, 1200),
+        // detalhamento da quadra (1.0 …), com a arquibancada (2 UN) dentro
+        grp('1.0', 400), sv('1.1', 'Limpeza', 100, 4, { codigo: '98525' }),
+        grp('2.0', 800), sv('2.1', 'Alambrado', 1, 600, { codigo: '102362' }), sv('2.2', 'Construção de arquibancada', 2, 100),
+      ] },
+    { arquivo_ordem: 1, pagina_inicio: 7, pagina_fim: 12,
+      // detalhamento de UMA arquibancada
+      itens: [grp('1.0', 100), sv('1.1', 'Escavação manual', 10, 6, { codigo: '93358' }), sv('1.2', 'Alvenaria', 2, 20, { codigo: '103335' })] },
+  ]);
+  const cod = r.itens.map((i) => i.item_codigo);
+  assert.deepEqual(cod, ['1', '2', '2.1', '2.1.1', '2.2', '2.2.1', '2.2.2', '2.2.2.1', '2.2.2.1.1', '2.2.2.1.2']);
+  const porCodigo = Object.fromEntries(r.itens.map((i) => [i.item_codigo, i]));
+  assert.equal(porCodigo['2'].tipo_linha, 'grupo');
+  assert.equal(porCodigo['2.2.2'].tipo_linha, 'grupo');
+  assert.equal(porCodigo['2.2.2.1.1'].quantidade, 20); // 10 × 2 arquibancadas
+  assert.equal(r.validacao.total_servicos, 1300);
+  assert.equal(r.validacao.incompleta, false);
+  assert.equal(porCodigo['2.1.1'].fonte, 'SINAPI');
+});
