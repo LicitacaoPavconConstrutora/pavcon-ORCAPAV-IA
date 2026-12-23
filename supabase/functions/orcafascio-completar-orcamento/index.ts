@@ -66,7 +66,7 @@ Deno.serve(async (req: Request) => {
     admin = getServiceRoleClient(user.id, traceId);
     const { data: lic } = await admin
       .from('licitacoes')
-      .select('id, status, criado_por, numero_edital, municipio, uf, bdi_referencia_edital, orcafascio_orcamento_base_id')
+      .select('id, status, criado_por, numero_edital, municipio, uf, bdi_referencia_edital, orcafascio_orcamento_base_id, cadastro_resumo')
       .eq('id', licitacaoId)
       .maybeSingle();
     if (!lic) return errorResponse(404, 'Licitação não encontrada.');
@@ -92,10 +92,16 @@ Deno.serve(async (req: Request) => {
     if (edErr) throw edErr;
     const cmp = compararComEdital(antes, edital ?? []);
     const faltando = cmp.itens.filter((i) => i.situacao === 'so_no_edital');
-    const zerados = antes.itens.filter((i) => !(i.total_com_bdi > 0)).map((i) => ({
+    const prefixo = licitacaoId.slice(0, 6).toUpperCase();
+    // Insumos próprios que o próprio OrçaPav pôs no orçamento e ficaram com
+    // preço zero (Lago Rodrigues, 23/12/2026: preço gravado para SP, orçamento
+    // em MA): o agente corrige o preço; os demais zerados só são informados.
+    const ehNosso = (c: string) => c.startsWith(`ITEM_${prefixo}_`) || c.startsWith('FALLBACK_');
+    const nossosZerados = antes.itens.filter((i) => !(i.total_com_bdi > 0) && i.base === 'Emp' && ehNosso(i.codigo));
+    const zerados = antes.itens.filter((i) => !(i.total_com_bdi > 0) && !(i.base === 'Emp' && ehNosso(i.codigo))).map((i) => ({
       item_codigo: i.item_codigo, codigo: i.codigo, base: i.base, descricao: i.descricao,
     }));
-    if (faltando.length === 0) {
+    if (faltando.length === 0 && nossosZerados.length === 0) {
       return jsonResponse({ ok: true, adicionados: [], nao_entraram: [], zerados, total_antes: antes.total_com_bdi, total_depois: antes.total_com_bdi, trace_id: traceId });
     }
 
@@ -109,10 +115,45 @@ Deno.serve(async (req: Request) => {
     const grupoDescricao = ['EDITAL', lic.numero_edital ?? lic.id.slice(0, 8), lic.municipio, lic.uf]
       .filter(Boolean).join(' / ').slice(0, 200);
     const grupo = (await findGroupByDescription(actx, grupoDescricao)) ?? (await createGroup(actx, { description: grupoDescricao }));
-    const uf = pickUF(lic.uf);
+    // UF dos preços do orçamento: a da tabela configurada no cadastro (ex.:
+    // "SINAPI MA 08/2026"); depois a do edital; depois a da licitação.
+    const bancos = ((lic.cadastro_resumo as { bancos_configurados?: string[] } | null)?.bancos_configurados ?? []);
+    const ufBanco = bancos.map((b) => String(b).match(/^\S+\s+([A-Z]{2})\b/)?.[1]).find(Boolean);
+    let ufEdital: string | undefined;
+    if (!ufBanco && !lic.uf) {
+      const { data: ex } = await admin.from('extracoes_ocr').select('json_corrigido, json_extraido')
+        .eq('licitacao_id', licitacaoId).in('status', ['sucesso', 'revisada_humano'])
+        .order('created_at', { ascending: false }).limit(1).maybeSingle();
+      const u = ((ex?.json_corrigido ?? ex?.json_extraido) as { cabecalho?: { uf?: string } } | null)?.cabecalho?.uf;
+      if (u && /^[A-Za-z]{2}$/.test(u)) ufEdital = u.toUpperCase();
+    }
+    const uf = ufBanco ?? (lic.uf ? pickUF(lic.uf) : ufEdital ?? 'SP');
     const bdi = Number(lic.bdi_referencia_edital ?? 0);
     const porItem = new Map((edital ?? []).map((e) => [String(e.item_codigo).trim(), e]));
-    const prefixo = licitacaoId.slice(0, 6).toUpperCase();
+    const precoSemBdi = (e: { preco_unitario_sem_bdi?: unknown; preco_unitario_com_bdi?: unknown } | undefined) =>
+      e?.preco_unitario_sem_bdi != null
+        ? Number(e.preco_unitario_sem_bdi)
+        : Math.floor((Number(e?.preco_unitario_com_bdi ?? 0) / (1 + bdi / 100)) * 100) / 100;
+
+    // Preço dos insumos próprios que já estão no orçamento com zero
+    const corrigidos: Array<{ item_codigo: string; codigo: string; preco_sem_bdi: number }> = [];
+    const naoCorrigidos: Array<{ item_codigo: string; motivo: string }> = [];
+    for (const z of nossosZerados) {
+      const e = porItem.get(z.item_codigo);
+      const preco = precoSemBdi(e);
+      if (!(preco > 0)) { naoCorrigidos.push({ item_codigo: z.item_codigo, motivo: 'sem preço na planilha do edital' }); continue; }
+      try {
+        const r = await findMyBaseResourceByCode(actx, z.codigo);
+        if (!r) throw new Error('insumo não encontrado no MyBase');
+        if (Math.abs(Number(r.locals?.[uf]?.pnd ?? 0) - preco) >= 0.005) {
+          const g = await gravarPrecoInsumo(actx, r, uf, preco);
+          if (!g.ok) throw new Error('o Orçafascio não gravou o preço');
+        }
+        corrigidos.push({ item_codigo: z.item_codigo, codigo: z.codigo, preco_sem_bdi: preco });
+      } catch (err) {
+        naoCorrigidos.push({ item_codigo: z.item_codigo, motivo: err instanceof Error ? err.message.slice(0, 150) : String(err) });
+      }
+    }
 
     const itens: BudgetItem[] = [];
     const preparados: Array<{ item_codigo: string; codigo: string; preco_sem_bdi: number; descricao: string }> = [];
@@ -120,9 +161,7 @@ Deno.serve(async (req: Request) => {
     for (const f of faltando) {
       const e = porItem.get(f.item_codigo);
       const qtd = Number(e?.quantidade ?? 0);
-      const semBdi = e?.preco_unitario_sem_bdi != null
-        ? Number(e.preco_unitario_sem_bdi)
-        : Math.floor((Number(e?.preco_unitario_com_bdi ?? 0) / (1 + bdi / 100)) * 100) / 100;
+      const semBdi = precoSemBdi(e);
       if (!e || !(qtd > 0) || !(semBdi > 0)) {
         naoEntraram.push({ item_codigo: f.item_codigo, motivo: 'sem quantidade ou preço na planilha do edital' });
         continue;
@@ -156,8 +195,13 @@ Deno.serve(async (req: Request) => {
     for (const ms of [4000, 6000, 8000, 10000]) {
       await esperar(ms);
       depois = await ler();
-      const presentes = new Set(depois.itens.map((i) => i.item_codigo));
-      if (preparados.every((p) => presentes.has(p.item_codigo))) break;
+      const presentes = new Set(depois.itens.filter((i) => i.total_com_bdi > 0 || !ehNosso(i.codigo)).map((i) => i.item_codigo));
+      if (preparados.every((p) => presentes.has(p.item_codigo)) && corrigidos.every((c) => presentes.has(c.item_codigo))) break;
+    }
+    // Preço corrigido no MyBase mas o orçamento continua lendo zero
+    const aindaZero = new Set(depois.itens.filter((i) => !(i.total_com_bdi > 0)).map((i) => i.item_codigo));
+    for (const c of corrigidos) {
+      if (aindaZero.has(c.item_codigo)) naoCorrigidos.push({ item_codigo: c.item_codigo, motivo: `preço gravado no MyBase (${uf}), mas o orçamento ainda mostra zero` });
     }
     const presentes = new Set(depois.itens.map((i) => i.item_codigo));
     const adicionados = preparados.filter((p) => presentes.has(p.item_codigo));
@@ -170,7 +214,7 @@ Deno.serve(async (req: Request) => {
       p_acao: 'completar_orcamento_base',
       p_usuario_id: user.id,
       p_valor_anterior: { total: antes.total_com_bdi },
-      p_valor_novo: { total: depois.total_com_bdi, adicionados, nao_entraram: naoEntraram },
+      p_valor_novo: { total: depois.total_com_bdi, adicionados, nao_entraram: naoEntraram, precos_corrigidos: corrigidos, uf },
       p_motivo: null,
       p_trace_id: traceId,
     });
@@ -183,8 +227,11 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({
       ok: true,
+      uf,
       adicionados,
       nao_entraram: naoEntraram,
+      precos_corrigidos: corrigidos.filter((c) => !aindaZero.has(c.item_codigo)),
+      precos_nao_corrigidos: naoCorrigidos,
       zerados,
       total_antes: antes.total_com_bdi,
       total_depois: depois.total_com_bdi,

@@ -449,6 +449,13 @@ export async function completarOrcamentoOrcafascio(
       `O total foi de ${fmt(Number(body.total_antes))} para ${fmt(Number(body.total_depois))}.`);
   }
   if (nao.length > 0) partes.push(`Não consegui incluir: ${nao.map((n) => `${n.item_codigo} (${n.motivo})`).join('; ')}.`);
+  const corr = (body.precos_corrigidos as Array<{ item_codigo: string }>) ?? [];
+  const naoCorr = (body.precos_nao_corrigidos as Array<{ item_codigo: string; motivo: string }>) ?? [];
+  if (corr.length > 0) {
+    partes.push(`Gravei o preço do edital em ${corr.length} item(ns) que estavam zerados: ${corr.map((c) => c.item_codigo).join(', ')}. ` +
+      `O total foi de ${fmt(Number(body.total_antes))} para ${fmt(Number(body.total_depois))}.`);
+  }
+  if (naoCorr.length > 0) partes.push(`Ainda sem preço: ${naoCorr.map((n) => `${n.item_codigo} (${n.motivo})`).join('; ')}.`);
   if (zer.length > 0) {
     partes.push(`Com preço zero no Orçafascio: ${zer.map((z) => `${z.item_codigo} (${z.base} ${z.codigo})`).join(', ')}. ` +
       'A tabela de preços usada não tem preço para esse código; ele precisa ser trocado no Orçafascio.');
