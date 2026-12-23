@@ -598,7 +598,8 @@ function consolidarInterno(blocosEntrada: BlocoResultado[], tirarEmenda: boolean
     avisos.push(
       `${remetem.length} serviço(s) remetem a planilha anexa que não foi encontrada no PDF extraído ` +
         `(${remetem.slice(0, 5).map((i) => `${i.item_codigo} "${(i.descricao ?? '').slice(0, 40)}"`).join('; ')}): ` +
-        'entram como valor fechado, sem composição — lançar à mão no Orçafascio ou anexar o PDF do detalhamento.',
+        'entram como valor fechado (composição própria com o preço do edital, um item só) — confira no ' +
+        'Orçafascio ou anexe o PDF do detalhamento.',
     );
   }
 
@@ -672,6 +673,26 @@ function consolidarInterno(blocosEntrada: BlocoResultado[], tirarEmenda: boolean
       usadas.add(chaveCodigo(it.codigo));
     }
     if (it.fonte === 'PROPRIA' && it.subitens.length === 0) propriasSemDetalhe.push(it.item_codigo);
+  }
+
+  // ---- Valor fechado -------------------------------------------------------
+  // Serviço com preço mas sem código de banco ("Planilha anexa", "Verba", sem
+  // código) não existe em base nenhuma: o Passo 2 o descartava e o orçamento
+  // perdia o valor inteiro (TESTE BATALHA 3.5.1 Iluminação, R$ 27.220,50).
+  // Vira composição própria de valor fechado: o Passo 1 cria no MyBase com o
+  // preço do edital como item único. Código único por linha — duas linhas
+  // "Planilha anexa" não podem cair na mesma composição.
+  for (const it of itens) {
+    if (it.tipo_linha !== 'servico' || it.subitens.length > 0) continue;
+    if (!(it.fonte == null || it.fonte === 'OUTRA') || !semComposicao(it)) continue;
+    const total = it.preco_total ?? (it.quantidade != null && it.preco_unitario_com_bdi != null
+      ? it.quantidade * it.preco_unitario_com_bdi : 0);
+    if (!(total > 0)) continue;
+    if (it.codigo) it.metadata.codigo_original = it.codigo;
+    it.codigo = `VF ${it.item_codigo}`;
+    it.fonte = 'PROPRIA';
+    it.metadata.valor_fechado = true;
+    it.metadata.fonte_inferida = 'PROPRIA (valor fechado: sem código de banco na planilha)';
   }
   const composicoesSemItem = [...composicoes.values()]
     .filter((c) => !usadas.has(chaveCodigo(c.codigo)))

@@ -46,4 +46,9 @@ test('TESTE BATALHA (linhas reais, formato do Gemini): fecha em R$ 478.100,00', 
   assert.equal(arq.length, 23);
   assert.ok(arq.every((i) => i.preco_unitario_com_bdi != null && i.preco_unitario_sem_bdi == null));
   assert.equal(cod['3.9.4.1.1'].preco_unitario_com_bdi, 117.02);
+  // 3.5.1 Iluminação "Planilha anexa": valor fechado, vira própria com código único
+  assert.equal(cod['3.5.1'].fonte, 'PROPRIA');
+  assert.equal(cod['3.5.1'].codigo, 'VF 3.5.1');
+  assert.equal(cod['3.5.1'].metadata.valor_fechado, true);
+  assert.equal(cod['3.5.1'].preco_total, 27220.5);
 });
