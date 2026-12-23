@@ -57,7 +57,13 @@ export interface BudgetItemComposition {
   qty: number;
 }
 
-export type BudgetItem = BudgetItemPhase | BudgetItemComposition;
+/** Insumo direto no orçamento: mesmo formato da composição, kind=resource
+ * (add_item.js da tela manda new_items[i][kind]=resource). */
+export interface BudgetItemResource extends Omit<BudgetItemComposition, 'kind'> {
+  kind: 'resource';
+}
+
+export type BudgetItem = BudgetItemPhase | BudgetItemComposition | BudgetItemResource;
 
 export interface BasesInput {
   atualizar_composicoes?: boolean;
@@ -564,7 +570,7 @@ export async function addItemsBatch(
       data[`${p}[descr]`] = it.descr;
       data[`${p}[parent_descr]`] = it.parent_descr ?? '';
     } else {
-      // composition
+      // composition | resource
       data[`${p}[base]`] = it.base;
       data[`${p}[base_id]`] = it.base_id;
       data[`${p}[public_banco_id]`] = it.public_banco_id ?? '';
@@ -785,6 +791,9 @@ export async function ajustarValorEstrito(
   ctx: OpContext,
   budgetId: string,
   valorFinal: number,
+  /** pct: usa "Descontar X%" da própria tela (report_pct=true) em vez de valor
+   * absoluto; valorFinal é ignorado e o alvo vira total atual × (1 − pct/100). */
+  opcoes: { pct?: number } = {},
 ): Promise<ResultadoAjuste> {
   const base = `/v2023/orc/orcamentos/${budgetId}`;
   const erro = (status: number, msg: string, details: unknown) =>
@@ -798,10 +807,18 @@ export async function ajustarValorEstrito(
   let form = lerFormulario(p1.texto, 'ajustar_valor_passo');
   if (!form) throw erro(200, 'o formulário do passo 1 não veio na página', { trecho: p1.texto.slice(0, 300) });
   definirCampo(form, 'type', '3');
-  definirCampo(form, 'report_pct', 'false');
-  definirCampo(form, 'final_price', precoBR(valorFinal));
-  definirCampo(form, 'discount', totalAntes != null && valorFinal > totalAntes ? 'false' : 'true');
-  definirCampo(form, 'pct', '');
+  if (opcoes.pct != null) {
+    if (totalAntes == null) throw erro(200, 'não li o total atual no passo 1', { trecho: p1.texto.slice(0, 300) });
+    valorFinal = Math.round(totalAntes * (1 - opcoes.pct / 100) * 100) / 100;
+    definirCampo(form, 'report_pct', 'true');
+    definirCampo(form, 'discount', opcoes.pct >= 0 ? 'true' : 'false');
+    definirCampo(form, 'pct', precoBR(Math.abs(opcoes.pct)));
+  } else {
+    definirCampo(form, 'report_pct', 'false');
+    definirCampo(form, 'final_price', precoBR(valorFinal));
+    definirCampo(form, 'discount', totalAntes != null && valorFinal > totalAntes ? 'false' : 'true');
+    definirCampo(form, 'pct', '');
+  }
 
   const passos: PassoAjuste[] = [];
   let ultima: RespostaForm = p1;
