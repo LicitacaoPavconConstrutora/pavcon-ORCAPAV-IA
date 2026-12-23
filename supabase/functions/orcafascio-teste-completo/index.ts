@@ -44,6 +44,7 @@ import {
   createGroup,
   findCompositionByCode,
   findGroupByDescription,
+  findMyBaseResourceByCode,
   getComposition,
   ROUNDING_TYPE,
 } from '../_shared/orcafascio-mybase.ts';
@@ -155,7 +156,18 @@ Deno.serve(async (req) => {
       return jsonResponse({ ok: true, por_codigo: porCodigo, por_id: porId });
     }
 
-    if (body.acao !== 'montar') return errorResponse(400, 'acao: montar | desconto | propria');
+    // Só leitura: um insumo próprio do MyBase (preços por UF, data, status).
+    if (body.acao === 'insumo_proprio') {
+      const { data: credApi } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
+        .eq('escopo', 'organizacional').eq('metadata->>auth_type', 'api').limit(1).maybeSingle();
+      if (!credApi) return errorResponse(422, 'Sem credencial da API paga (auth_type=api).');
+      const sApi = await authenticateOrcafascio(admin, credApi.id, { callerUserId, traceId });
+      const actx = { admin, session: sApi, credentialId: credApi.id, callerUserId, traceId };
+      const insumo = await findMyBaseResourceByCode(actx, String(body.codigo ?? '')).catch((e) => ({ erro: e instanceof Error ? e.message : String(e) }));
+      return jsonResponse({ ok: true, insumo });
+    }
+
+    if (body.acao !== 'montar') return errorResponse(400, 'acao: montar | desconto | propria | insumo_proprio');
     const carimbo = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
 
     // 1) Orçamento, bases, BDI, encargos
