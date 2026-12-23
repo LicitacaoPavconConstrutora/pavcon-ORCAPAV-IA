@@ -171,7 +171,10 @@ export function FloatingClaudio({ licitacaoId }: Props) {
         // corrigindo..." pra usuário saber o que tá rolando.
         const sessionKey = `orcapav_autofix_${licitacaoId}`;
         const jaRodou = typeof window !== 'undefined' && sessionStorage.getItem(sessionKey);
-        if (!jaRodou && diags.length > 0 && diags.some((d) => d.severidade === 'erro' || d.severidade === 'aviso')) {
+        // Só chama a IA quando há algo que ela sabe corrigir sozinha. Antes ela
+        // rodava com qualquer aviso e devolvia mensagem que não ajudava.
+        const CORRIGIVEIS_PELA_IA = new Set(['codes_descontinuados', 'codes_adaptados_nao_reclassificados']);
+        if (!jaRodou && diags.some((d) => CORRIGIVEIS_PELA_IA.has(d.tipo))) {
           if (typeof window !== 'undefined') sessionStorage.setItem(sessionKey, '1');
           // Pequeno delay pra UI montar antes
           setTimeout(() => disparoAutoFixSilencioso(), 800);
@@ -677,6 +680,19 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                             className="ds-btn ds-btn-p ds-btn-sm"
                           >
                             {formAberto[d.id] ? '✕ Fechar' : d.acao_acionavel.label}
+                          </button>
+                        )}
+                        {d.acao_acionavel?.tipo === 'reconferir_inicial' && (
+                          <button
+                            onClick={() => {
+                              // Relê o Orçafascio aqui e avisa a calculadora da readequada.
+                              window.dispatchEvent(new CustomEvent('orcapav:reconferir-inicial'));
+                              recarregar();
+                            }}
+                            disabled={isPending}
+                            className="ds-btn ds-btn-p ds-btn-sm"
+                          >
+                            {d.acao_acionavel.label}
                           </button>
                         )}
                         {d.acao_acionavel?.tipo === 'forcar_total_inline' && (

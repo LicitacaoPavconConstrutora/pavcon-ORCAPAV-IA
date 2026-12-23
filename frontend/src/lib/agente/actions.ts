@@ -5,6 +5,7 @@ import { createClient } from '@/lib/supabase/server';
 import { revalidatePath } from 'next/cache';
 import { type ContextoAnalise, type Diagnostico, rodarAnalise } from './detectores';
 import { exigirEdicaoLicitacao, exigirPapel, PAPEIS_EDITORES } from '@/lib/auth';
+import { calcularProposta } from '@/app/licitacoes/[id]/actions';
 
 // Autorização: perfil ativo e editor da licitação (dono ou admin). As
 // Server Actions usam o service-role, então a checagem tem que ser aqui.
@@ -165,7 +166,39 @@ export async function analisarLicitacao(
     }
   }
 
+  // O que está de fato no Orçafascio: lê a proposta inicial (orçamento base)
+  // e compara com a planilha do edital. Manda sobre as suposições feitas a
+  // partir da extração, que geravam avisos errados ("vai ficar R$ 0,00"...).
+  let orcafascio: ContextoAnalise['orcafascio'] = null;
+  let orcafascioErro: string | null = null;
+  if (licitacao.orcafascio_orcamento_base_id && licitacao.status === 'fase1_concluida') {
+    const p = await calcularProposta(licitacaoId, 1);
+    if (p.error || !p.comparacao_edital) {
+      orcafascioErro = p.error ?? 'O Orçafascio não devolveu a comparação.';
+    } else {
+      const c = p.comparacao_edital;
+      orcafascio = {
+        total_inicial: c.total_inicial,
+        total_edital: c.total_edital,
+        diferenca: c.diferenca,
+        acima_do_orgao: c.acima_do_orgao,
+        itens_acima: c.itens.filter((i) => i.diferenca > 0 && i.situacao !== 'so_no_edital').map((i) => ({
+          item_codigo: i.item_codigo, descricao: i.descricao, pu_edital: i.pu_edital, pu_inicial: i.pu_inicial,
+          qtd_edital: i.qtd_edital, qtd_inicial: i.qtd_inicial, diferenca: i.diferenca,
+        })),
+        itens_zerados: p.itens.filter((i) => !(i.total_edital > 0)).map((i) => ({
+          item_codigo: i.item_codigo ?? '', descricao: i.descricao ?? '', codigo: i.codigo ?? '',
+        })),
+        faltando_no_orcafascio: c.itens.filter((i) => i.situacao === 'so_no_edital').map((i) => ({
+          item_codigo: i.item_codigo, descricao: i.descricao, total_edital: i.total_edital,
+        })),
+      };
+    }
+  }
+
   const ctx: ContextoAnalise = {
+    orcafascio,
+    orcafascioErro,
     licitacao: licitacao as ContextoAnalise['licitacao'],
     cabecalho,
     servicos: (servicos ?? []) as ContextoAnalise['servicos'],
@@ -188,7 +221,20 @@ export async function analisarLicitacao(
   const tiposExistentes = new Set((existentes ?? []).map((e) => e.tipo));
   const tiposNovos = new Set(novos.map((n) => n.tipo));
 
-  // 4) Insere os diagnósticos novos (que não existem como pendente)
+  // 4) Atualiza os que já estavam pendentes com o conteúdo de agora (antes
+  // ficavam com o texto da primeira detecção, ex.: "27 códigos" desatualizado)
+  for (const n of novos.filter((d) => tiposExistentes.has(d.tipo))) {
+    await admin.from('agente_diagnosticos').update({
+      severidade: n.severidade,
+      titulo: n.titulo,
+      mensagem: n.mensagem ?? null,
+      sugestao: n.sugestao ?? null,
+      acao_acionavel: n.acao_acionavel ?? null,
+      contexto: n.contexto ?? null,
+    }).eq('licitacao_id', licitacaoId).eq('status', 'pendente').eq('tipo', n.tipo);
+  }
+
+  // 4b) Insere os diagnósticos novos (que não existem como pendente)
   const aInserir = novos.filter((n) => !tiposExistentes.has(n.tipo));
   if (aInserir.length > 0) {
     await admin.from('agente_diagnosticos').insert(

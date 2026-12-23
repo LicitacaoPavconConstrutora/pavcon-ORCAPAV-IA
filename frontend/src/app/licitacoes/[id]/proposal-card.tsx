@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useEffect, useRef, useState, useTransition } from 'react';
 import { formatBRL } from '@/lib/utils';
 import {
   abrirNovaRevisao,
@@ -85,6 +85,15 @@ export function ProposalCard({
     warnings?: string[];
   } | null>(null);
 
+  // "Já ajustei" (aqui ou no agente): relê a proposta inicial no Orçafascio e
+  // atualiza a calculadora com o mesmo desconto (ou 1% só para conferir).
+  const reconferirRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    const h = () => reconferirRef.current();
+    window.addEventListener('orcapav:reconferir-inicial', h);
+    return () => window.removeEventListener('orcapav:reconferir-inicial', h);
+  }, []);
+
   const role = usuario?.role ?? '';
   const isAdmin = role === 'admin';
   const podeEditar = isAdmin || (role === 'orcamentista' && criadoPor === usuario?.id);
@@ -122,6 +131,26 @@ export function ProposalCard({
       }
     });
   }
+
+  useEffect(() => {
+    reconferirRef.current = () => {
+      if (valorAlvoUsado != null) handleCalc(desconto, valorAlvoUsado);
+      else handleCalc(descontoValido ? desconto : 1);
+    };
+  });
+
+  // Ao abrir a página, já lê a proposta inicial no Orçafascio e compara com o
+  // órgão: ninguém precisa clicar para ver o que está acima.
+  useEffect(() => {
+    if (status !== 'fase1_concluida' || !orcamentoBaseId) return;
+    const t = setTimeout(() => reconferirRef.current(), 0);
+    return () => clearTimeout(t);
+  }, [status, orcamentoBaseId]);
+
+  // Só mostra totais da proposta quando há um desconto (ou valor) escolhido;
+  // a leitura automática usa 1% apenas para trazer a proposta inicial.
+  const mostrarProposta = result != null &&
+    (valorAlvoUsado != null || (descontoValido && Math.abs(result.desconto_solicitado_pct - desconto) < 1e-9));
 
   function handleCadastrar() {
     if (!result || !(descontoValido || valorAlvoUsado != null) || !orcamentoBaseId) return;
@@ -344,7 +373,7 @@ export function ProposalCard({
               type="text"
               inputMode="decimal"
               value={descontoStr}
-              onChange={(e) => { setDescontoStr(e.target.value); setResult(null); setValorAlvoUsado(null); }}
+              onChange={(e) => { setDescontoStr(e.target.value); setValorAlvoUsado(null); }}
               disabled={isPending || !podeEditar}
               placeholder="ex.: 10"
               className="w-24 rounded border border-zinc-300 px-2 py-1 text-lg font-semibold text-zinc-900 focus:border-amber-500 focus:outline-none disabled:opacity-50"
@@ -360,9 +389,9 @@ export function ProposalCard({
         <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3">
           <p className="text-[11px] uppercase tracking-wide text-emerald-700">Total da proposta</p>
           <p className="mt-1 text-lg font-semibold text-emerald-900">
-            {result ? formatBRL(result.total_proposta_com_bdi) : '—'}
+            {mostrarProposta ? formatBRL(result.total_proposta_com_bdi) : '—'}
           </p>
-          {result && (
+          {mostrarProposta && (
             <p className="text-[11px] text-emerald-700">
               Economia: {formatBRL(result.economia)} ({result.desconto_efetivo_global_pct.toFixed(2)}% efetivo)
             </p>
@@ -398,10 +427,22 @@ export function ProposalCard({
                 : `Proposta inicial dentro do valor do órgão (${formatBRL(c.total_inicial)} × ${formatBRL(c.total_edital)}).`}
             </p>
             {c.acima_do_orgao && (
-              <p className="text-red-900">
-                O valor do órgão é o máximo para a contratação. A engenharia ajusta no Orçafascio os itens abaixo
-                (do maior para o menor) e depois clica em <strong>Calcular proposta</strong> de novo para conferir.
-              </p>
+              <>
+                <p className="text-red-900">
+                  O valor do órgão é o máximo para a contratação. A engenharia ajusta no Orçafascio os itens abaixo
+                  (do maior para o menor). Depois marque a caixa: o OrçaPav lê o Orçafascio de novo e atualiza a calculadora.
+                </p>
+                <label className="flex cursor-pointer items-center gap-2 rounded border border-red-300 bg-white px-2 py-1.5 font-medium text-red-900">
+                  <input
+                    type="checkbox"
+                    checked={isPending}
+                    onChange={(e) => { if (e.target.checked) reconferirRef.current(); }}
+                    disabled={isPending}
+                    className="h-4 w-4"
+                  />
+                  {isPending ? 'Lendo o Orçafascio…' : 'A engenharia já ajustou no Orçafascio — conferir de novo'}
+                </label>
+              </>
             )}
             {c.itens.length > 0 && (
               <>
@@ -574,7 +615,7 @@ export function ProposalCard({
         {podeEditar && (
           <button
             onClick={handleCadastrar}
-            disabled={isPending || !result || !orcamentoBaseId || !overrideValido}
+            disabled={isPending || !mostrarProposta || !orcamentoBaseId || !overrideValido}
             title={!orcamentoBaseId ? 'Cadastre o orçamento base primeiro' : undefined}
             className="ds-btn ds-btn-p"
           >
@@ -638,7 +679,7 @@ export function ProposalCard({
         </div>
       )}
 
-      {result && (
+      {mostrarProposta && (
         <div className="space-y-3 rounded-md border border-amber-200 bg-white p-4 text-sm">
           <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs md:grid-cols-4">
             <div>

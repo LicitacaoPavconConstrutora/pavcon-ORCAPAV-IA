@@ -65,6 +65,22 @@ export interface ContextoAnalise {
     codigo_original: string;
     descricao: string | null;
   }>;
+  /**
+   * O que está de fato no Orçafascio (proposta inicial = orçamento base),
+   * lido na hora da análise. Quando existe, manda sobre as suposições feitas
+   * a partir da extração (códigos "descontinuados", composições vazias...).
+   */
+  orcafascio?: {
+    total_inicial: number;
+    total_edital: number;
+    diferenca: number;
+    acima_do_orgao: boolean;
+    itens_acima: Array<{ item_codigo: string; descricao: string; pu_edital: number | null; pu_inicial: number | null; qtd_edital: number | null; qtd_inicial: number | null; diferenca: number }>;
+    itens_zerados: Array<{ item_codigo: string; descricao: string; codigo: string }>;
+    faltando_no_orcafascio: Array<{ item_codigo: string; descricao: string; total_edital: number }>;
+  } | null;
+  /** Erro ao ler o Orçafascio (sessão, orçamento apagado...). */
+  orcafascioErro?: string | null;
   // Composições próprias sem detalhamento (sem sub-itens)
   composicoesVazias: Array<{
     item_codigo: string;
@@ -93,6 +109,9 @@ export interface ContextoAnalise {
 // Detector 1: codes descontinuados (legacy) sem mapeamento
 // =============================================================================
 function detectarCodesLegacy(ctx: ContextoAnalise): Diagnostico[] {
+  // Com o orçamento lido no Orçafascio, o que vale é item zerado de verdade
+  // (detectarItensZerados); a lista de mapeamentos pendentes vira ruído.
+  if (ctx.orcafascio) return [];
   if (ctx.codesPendentes.length === 0) return [];
   // Conta por banco pra mensagem clara
   const porBanco = new Map<string, number>();
@@ -123,6 +142,7 @@ function detectarCodesLegacy(ctx: ContextoAnalise): Diagnostico[] {
 // Detector 2: composições PROPRIA sem detalhamento (criadas em branco)
 // =============================================================================
 function detectarComposicoesVazias(ctx: ContextoAnalise): Diagnostico[] {
+  if (ctx.orcafascio) return []; // o Orçafascio diz o que está zerado de verdade
   if (ctx.composicoesVazias.length === 0) return [];
   return [{
     tipo: 'composicoes_vazias',
@@ -147,6 +167,7 @@ function detectarComposicoesVazias(ctx: ContextoAnalise): Diagnostico[] {
 // Detector 3: data_base_descricao genérica (alta chance de fallback)
 // =============================================================================
 function detectarDataBaseGenerica(ctx: ContextoAnalise): Diagnostico[] {
+  if (ctx.orcafascio) return []; // orçamento já tem preço no Orçafascio: data-base não é mais o problema
   const desc = ctx.cabecalho?.data_base_descricao ?? '';
   if (!desc) {
     return [{
@@ -199,7 +220,8 @@ const BANCOS_UF_FIXA: Record<string, string> = {
   SCO: 'RJ', DERPR: 'PR', CAEMA: 'MA', CAERN: 'RN',
   COMPESA: 'PE',
 };
-function detectarBancoUFFixa(ctx: ContextoAnalise): Diagnostico[] {
+/** @deprecated só informativo, sem ação: não aparece mais (dez/2026). */
+export function detectarBancoUFFixa(ctx: ContextoAnalise): Diagnostico[] {
   const bases = ctx.cabecalho?.bases_utilizadas ?? [];
   const ufEdital = (ctx.cabecalho?.uf ?? '').toUpperCase();
   if (!ufEdital) return [];
@@ -239,6 +261,7 @@ function detectarCadastroIncompleto(ctx: ContextoAnalise): Diagnostico[] {
 // Detector 6: orçamento com muitos items (>= 280, risco de chunking 300)
 // =============================================================================
 function detectarOrcamentoGrande(ctx: ContextoAnalise): Diagnostico[] {
+  if (ctx.orcafascio) return []; // já cadastrado: o que falta aparece em "faltando no Orçafascio"
   const total = ctx.servicos.length;
   if (total < 280) return [];
   return [{
@@ -258,6 +281,7 @@ function detectarOrcamentoGrande(ctx: ContextoAnalise): Diagnostico[] {
 // Detector 7: PROPRIA sem code do edital (vai usar COMPOSIC_<item>)
 // =============================================================================
 function detectarPropriaSemCodigo(ctx: ContextoAnalise): Diagnostico[] {
+  if (ctx.licitacao.orcafascio_orcamento_base_id) return []; // só ajuda antes do cadastro
   const semCode = ctx.servicos.filter(
     (s) => s.fonte === 'PROPRIA' && (!s.codigo || s.codigo.trim() === ''),
   );
@@ -361,6 +385,7 @@ function detectarOrcamentoAbaixoDoEdital(ctx: ContextoAnalise): Diagnostico[] {
   // 42f4d8d (revert: ajustarValor passo_1 + auto-ajuste no cadastro) — volta
   // a tirar o acao_acionavel daqui e deixar só o aviso manual de novo.
   if (!ctx.licitacao.orcafascio_orcamento_base_id) return [];
+  if (ctx.orcafascio) return []; // substituído pela comparação real (detectarInicialAcimaDoOrgao)
   const totalExtraido = ctx.totalExtraidoServicos ?? 0;
   if (totalExtraido <= 0) return [];
   const temComposVazias = (ctx.composicoesVazias?.length ?? 0) > 0;
@@ -412,6 +437,11 @@ function detectarDivergenciasConferencia(ctx: ContextoAnalise): Diagnostico[] {
   if (divergencias.length === 0) return [];
 
   const graves = divergencias.filter((d) => d.tipo === 'invencao' || d.tipo === 'item_faltando');
+  // Só descrição/ordem diferentes não mudam valor: não vale um aviso. E, com o
+  // orçamento já conferido contra o Orçafascio, só sobra o que é grave.
+  const relevantes = divergencias.filter((d) => d.tipo !== 'descricao_divergente' && d.tipo !== 'fora_de_ordem');
+  if (relevantes.length === 0) return [];
+  if (ctx.orcafascio && graves.length === 0) return [];
   const severidade: Severidade = graves.length > 0 ? 'erro' : 'aviso';
 
   const porTipo = new Map<string, number>();
@@ -436,13 +466,96 @@ function detectarDivergenciasConferencia(ctx: ContextoAnalise): Diagnostico[] {
 }
 
 // =============================================================================
+// Detectores com o Orçafascio lido na hora (proposta inicial × órgão)
+// =============================================================================
+const brl = (n: number) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+
+function detectarOrcafascioIlegivel(ctx: ContextoAnalise): Diagnostico[] {
+  if (!ctx.licitacao.orcafascio_orcamento_base_id || ctx.orcafascio || !ctx.orcafascioErro) return [];
+  return [{
+    tipo: 'orcafascio_nao_lido',
+    severidade: 'aviso',
+    titulo: 'Não consegui ler a proposta inicial no Orçafascio',
+    mensagem: ctx.orcafascioErro,
+    sugestao: 'Confira se o orçamento base ainda existe no Orçafascio e clique em "Conferir de novo".',
+    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
+  }];
+}
+
+function detectarInicialAcimaDoOrgao(ctx: ContextoAnalise): Diagnostico[] {
+  const o = ctx.orcafascio;
+  if (!o) return [];
+  if (!o.acima_do_orgao) {
+    return [{
+      tipo: 'inicial_dentro_do_orgao',
+      severidade: 'sucesso',
+      titulo: `Proposta inicial dentro do valor do órgão (${brl(o.total_inicial)} × ${brl(o.total_edital)})`,
+      mensagem: 'Pode seguir para a proposta readequada.',
+    }];
+  }
+  const top = o.itens_acima.slice(0, 8)
+    .map((i) => `${i.item_codigo}: ${i.pu_inicial != null ? brl(i.pu_inicial) : '—'} × órgão ${i.pu_edital != null ? brl(i.pu_edital) : '—'} (+${brl(i.diferenca)})` +
+      (i.qtd_edital != null && i.qtd_inicial != null && Math.abs(i.qtd_edital - i.qtd_inicial) > 0.0001
+        ? ` — quantidade ${i.qtd_inicial} × ${i.qtd_edital}` : ''))
+    .join('; ');
+  return [{
+    tipo: 'inicial_acima_do_orgao',
+    severidade: 'erro',
+    titulo: `Proposta inicial ${brl(o.diferenca)} acima do valor do órgão`,
+    mensagem:
+      `Orçafascio ${brl(o.total_inicial)} × órgão ${brl(o.total_edital)}. O valor do órgão é o máximo para a ` +
+      `contratação. Itens acima (maiores primeiro): ${top}` +
+      (o.itens_acima.length > 8 ? ` e mais ${o.itens_acima.length - 8}.` : '.'),
+    sugestao:
+      'A engenharia ajusta esses itens no Orçafascio. Depois clique em "Já ajustei — conferir de novo": ' +
+      'eu leio o Orçafascio outra vez e atualizo a calculadora da readequada.',
+    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '✅ Já ajustei — conferir de novo' },
+    contexto: { itens_acima: o.itens_acima.slice(0, 30), total_inicial: o.total_inicial, total_edital: o.total_edital },
+  }];
+}
+
+function detectarItensZerados(ctx: ContextoAnalise): Diagnostico[] {
+  const z = ctx.orcafascio?.itens_zerados ?? [];
+  if (z.length === 0) return [];
+  return [{
+    tipo: 'itens_zerados_orcafascio',
+    severidade: 'erro',
+    titulo: `${z.length} item(ns) com preço R$ 0,00 no Orçafascio`,
+    mensagem: z.slice(0, 10).map((i) => `${i.item_codigo} ${i.codigo} ${i.descricao.slice(0, 60)}`).join('; ') +
+      (z.length > 10 ? ` e mais ${z.length - 10}.` : '.'),
+    sugestao: 'Preencha o preço desses itens no Orçafascio (ou troque o código) e clique em "Conferir de novo".',
+    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
+    contexto: { itens: z.slice(0, 30) },
+  }];
+}
+
+function detectarFaltandoNoOrcafascio(ctx: ContextoAnalise): Diagnostico[] {
+  const f = ctx.orcafascio?.faltando_no_orcafascio ?? [];
+  if (f.length === 0) return [];
+  const soma = f.reduce((s, i) => s + i.total_edital, 0);
+  return [{
+    tipo: 'itens_faltando_orcafascio',
+    severidade: 'erro',
+    titulo: `${f.length} item(ns) do edital não estão no Orçafascio (${brl(soma)})`,
+    mensagem: f.slice(0, 10).map((i) => `${i.item_codigo} ${i.descricao.slice(0, 60)} (${brl(i.total_edital)})`).join('; ') +
+      (f.length > 10 ? ` e mais ${f.length - 10}.` : '.'),
+    sugestao: 'Adicione esses itens no Orçafascio com a mesma numeração do edital e clique em "Conferir de novo".',
+    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
+    contexto: { itens: f.slice(0, 30) },
+  }];
+}
+
+// =============================================================================
 // Orchestrator
 // =============================================================================
 export const DETECTORES: Array<(ctx: ContextoAnalise) => Diagnostico[]> = [
+  detectarOrcafascioIlegivel,
+  detectarInicialAcimaDoOrgao,
+  detectarItensZerados,
+  detectarFaltandoNoOrcafascio,
   detectarCodesLegacy,
   detectarComposicoesVazias,
   detectarDataBaseGenerica,
-  detectarBancoUFFixa,
   detectarCadastroIncompleto,
   detectarOrcamentoGrande,
   detectarPropriaSemCodigo,
