@@ -42,7 +42,9 @@ import {
   addItemsToComposition,
   createComposition,
   createGroup,
+  findCompositionByCode,
   findGroupByDescription,
+  getComposition,
   ROUNDING_TYPE,
 } from '../_shared/orcafascio-mybase.ts';
 
@@ -95,7 +97,7 @@ Deno.serve(async (req) => {
     .gt('expira_em', new Date().toISOString()).maybeSingle();
   if (!tok) return errorResponse(403, 'Proibido.');
 
-  let body: { acao?: string; budget_id?: string; pct?: number; tipo?: number };
+  let body: { acao?: string; budget_id?: string; pct?: number; tipo?: number; codigo?: string; id?: string };
   try { body = await req.json(); } catch { return errorResponse(400, 'JSON inválido.'); }
 
   const { data: credWeb } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
@@ -140,7 +142,20 @@ Deno.serve(async (req) => {
       });
     }
 
-    if (body.acao !== 'montar') return errorResponse(400, 'acao: montar | desconto');
+    // Só leitura: como a composição própria ficou no MyBase (itens, bases, preços).
+    if (body.acao === 'propria') {
+      const { data: credApi } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
+        .eq('escopo', 'organizacional').eq('metadata->>auth_type', 'api').limit(1).maybeSingle();
+      if (!credApi) return errorResponse(422, 'Sem credencial da API paga (auth_type=api).');
+      const sApi = await authenticateOrcafascio(admin, credApi.id, { callerUserId, traceId });
+      const actx = { admin, session: sApi, credentialId: credApi.id, callerUserId, traceId };
+      const porCodigo = body.codigo ? await findCompositionByCode(actx, String(body.codigo)).catch((e) => ({ erro: String(e) })) : null;
+      const id = body.id ?? (porCodigo as { id?: string } | null)?.id;
+      const porId = id ? await getComposition(actx, String(id)).catch((e) => ({ erro: e instanceof Error ? e.message : String(e), detalhes: (e as { details?: unknown }).details ?? null })) : null;
+      return jsonResponse({ ok: true, por_codigo: porCodigo, por_id: porId });
+    }
+
+    if (body.acao !== 'montar') return errorResponse(400, 'acao: montar | desconto | propria');
     const carimbo = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
 
     // 1) Orçamento, bases, BDI, encargos
@@ -211,7 +226,7 @@ Deno.serve(async (req) => {
         subitens.push({ bank: 'SINAPI', code: '88316', qty: 0.6, type: 'composition' }); // servente com encargos
         subitens.push({ bank: 'SINAPI', code: '88309', qty: 0.4, type: 'composition' }); // pedreiro com encargos
         for (const s of subitens) {
-          try { await addItemsToComposition(actx, comp.id, { items: [s] } as never); itensP.push({ payload: s, ok: true }); }
+          try { await addItemsToComposition(actx, comp.id, [s] as never); itensP.push({ payload: s, ok: true }); }
           catch (e) { itensP.push({ payload: s, ok: false, erro: (e instanceof Error ? e.message : String(e)).slice(0, 200) }); }
         }
         propria = { codigo: codigoPropria, id: comp.id, itens: itensP };

@@ -50,6 +50,10 @@ export interface OpcoesCalculo {
   modo?: ModoArredondamento;
   /** % de mão de obra por banco, usado só quando não há decomposição. */
   pctMoPorBanco?: Record<string, number>;
+  /** Edital exige desconto linear (Ajuste RDC no Orçafascio): o desconto vale
+   * sobre o preço inteiro, mão de obra inclusive. Padrão: false ("Somente
+   * Preços", a MO fica igual — Acórdão 938/2014 TCU). */
+  descontoLinear?: boolean;
 }
 
 export interface ItemResultado {
@@ -211,7 +215,9 @@ export function calcularPropostaItens(
     let metodo: MetodoMo = 'sem_mo';
     let obs = '';
     const subs = it.subitens ?? [];
-    if (fonte === 'PROPRIA' && subs.length > 0) {
+    if (opcoes.descontoLinear) {
+      obs = 'Desconto linear (exigido pelo edital): aplicado sobre o preço inteiro, mão de obra inclusive.';
+    } else if (fonte === 'PROPRIA' && subs.length > 0) {
       for (const s of subs) {
         if (!ehMaoDeObra(s)) continue;
         mo += (paraDecimal(s.coeficiente) * paraDecimal(s.preco_unitario)) / ESCALA;

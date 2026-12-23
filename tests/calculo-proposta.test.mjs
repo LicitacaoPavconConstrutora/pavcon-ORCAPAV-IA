@@ -116,3 +116,23 @@ test('item só com PU com BDI: PU sem BDI sai de com ÷ (1+BDI), não vira zero 
   // desconto de 5% só sobre o que não é mão de obra (SINAPI estimado em 27%): ~3,65% no total
   assert.ok(r.total_proposta > r.total_edital * 0.95 && r.total_proposta < r.total_edital * 0.98, String(r.total_proposta));
 });
+
+test('desconto linear (edital exige, Ajuste RDC): 5% sobre o preço inteiro, MO inclusive', () => {
+  const itens = [
+    { item_codigo: '1', fonte: 'SINAPI', quantidade: 10, pu_sem_bdi: 100 },
+    { item_codigo: '2', fonte: 'PROPRIA', quantidade: 2, pu_sem_bdi: 50,
+      subitens: [{ classe: 'MAO_DE_OBRA', unidade: 'H', descricao: 'PEDREIRO', coeficiente: 1, preco_unitario: 30 }] },
+  ];
+  const padrao = calcularPropostaItens(itens, { bdiPercentual: 25, descontoPercentual: 5 });
+  const linear = calcularPropostaItens(itens, { bdiPercentual: 25, descontoPercentual: 5, descontoLinear: true });
+  // padrão: a MO fica igual, o desconto efetivo fica abaixo de 5% e pede aceite da MO estimada
+  assert.ok(padrao.desconto_efetivo_global_pct < 5);
+  assert.equal(padrao.requer_aceite_mo_estimada, true);
+  // linear: 5% em tudo, sem MO estimada a aceitar
+  assert.equal(linear.total_edital, 1375);
+  // 95,00 × 1,25 × 10 = 1187,50; 47,50 × 1,25 = 59,375 → truncado 59,37 × 2 = 118,74
+  assert.equal(linear.total_proposta, 1306.24);
+  assert.ok(Math.abs(linear.desconto_efetivo_global_pct - 5) < 0.01);
+  assert.equal(linear.requer_aceite_mo_estimada, false);
+  assert.ok(linear.itens.every((i) => i.mo_unitario === 0));
+});
