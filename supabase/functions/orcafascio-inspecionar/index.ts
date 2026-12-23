@@ -22,6 +22,15 @@ import { authenticateOrcafascioWeb } from '../_shared/orcafascio-web.ts';
 const BASE = 'https://app.orcafascio.com';
 const PREFIXOS = ['/orc/', '/v2023/', '/bud/'];
 const PROIBIDO = /(destroy|delete|excluir|remov|copiar|ajust|update|sincron|import|create|new_passo|logout|duplicar|apagar|lixeira|restaur|salvar|save|enviar)/i;
+// Telas de formulário liberadas só para LEITURA (GET da página que mostra o
+// formulário; o envio é outro endereço e continua bloqueado). Autorizado pelo
+// usuário em 22/12/2026 para estudar a proposta readequada e a importação.
+const LEITURA_LIBERADA = [
+  /^\/v2023\/orc\/orcamentos\/[a-f0-9]{24}\/ajustar_valor_passo_1$/,
+  /^\/v2023\/orc\/orcamentos\/[a-f0-9]{24}\/excel_imports\/new$/,
+  /^\/v2023\/orc\/orcamentos\/[a-f0-9]{24}\/pdf_import$/,
+];
+const liberado = (caminho: string) => LEITURA_LIBERADA.some((r) => r.test(caminho.split('?')[0]));
 
 async function sha256(s: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
@@ -44,10 +53,10 @@ Deno.serve(async (req) => {
     .maybeSingle();
   if (!tok) return errorResponse(403, 'Proibido.');
 
-  let body: { path?: string; grep?: string; max?: number; credential_id?: string };
+  let body: { path?: string; grep?: string; max?: number; offset?: number; janela?: number; credential_id?: string };
   try { body = await req.json(); } catch { return errorResponse(400, 'JSON inválido.'); }
   const path = String(body.path ?? '');
-  if (!PREFIXOS.some((p) => path.startsWith(p)) || PROIBIDO.test(path) || path.includes('..')) {
+  if (!PREFIXOS.some((p) => path.startsWith(p)) || (PROIBIDO.test(path) && !liberado(path)) || path.includes('..')) {
     return errorResponse(400, 'Caminho não permitido (só leitura em /orc, /v2023, /bud).');
   }
 
@@ -84,7 +93,7 @@ Deno.serve(async (req) => {
       if (r.status >= 300 && r.status < 400 && location) {
         await r.body?.cancel();
         const prox = new URL(location, url);
-        if (prox.host !== new URL(BASE).host || PROIBIDO.test(prox.pathname)) {
+        if (prox.host !== new URL(BASE).host || (PROIBIDO.test(prox.pathname) && !liberado(prox.pathname))) {
           return { passos, status: r.status, login: prox.pathname.includes('/login'), texto: '', tipo: '' };
         }
         if (prox.pathname.includes('/login')) return { passos, status: r.status, login: true, texto: '', tipo: '' };
@@ -100,10 +109,23 @@ Deno.serve(async (req) => {
     let res = await buscar(false);
     if (res.login) res = await buscar(true);
     const max = Math.min(Math.max(Number(body.max ?? 12000), 0), 60000);
+    const offset = Math.max(Number(body.offset ?? 0), 0);
     let trechos: string[] = [];
     if (body.grep) {
-      const re = new RegExp(body.grep, 'i');
-      trechos = res.texto.split('\n').filter((l) => re.test(l)).slice(0, 300).map((l) => l.trim().slice(0, 400));
+      const janela = Math.min(Math.max(Number(body.janela ?? 0), 0), 2000);
+      if (janela > 0) {
+        // Páginas e JSONs de uma linha só: devolve o texto em volta de cada
+        // ocorrência, em vez da linha inteira cortada em 400 caracteres.
+        const re = new RegExp(body.grep, 'gi');
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(res.texto)) !== null && trechos.length < 60) {
+          trechos.push(res.texto.slice(Math.max(0, m.index - janela), m.index + m[0].length + janela));
+          if (m[0].length === 0) re.lastIndex++;
+        }
+      } else {
+        const re = new RegExp(body.grep, 'i');
+        trechos = res.texto.split('\n').filter((l) => re.test(l)).slice(0, 300).map((l) => l.trim().slice(0, 400));
+      }
     }
     return jsonResponse({
       status: res.status,
@@ -111,7 +133,7 @@ Deno.serve(async (req) => {
       tamanho: res.texto.length,
       passos: res.passos.map((p) => ({ ...p, url: p.url.replace(BASE, '') })),
       trechos,
-      corpo: res.texto.slice(0, max),
+      corpo: res.texto.slice(offset, offset + max),
     });
   } catch (e) {
     return errorResponse(502, e instanceof Error ? e.message : String(e));

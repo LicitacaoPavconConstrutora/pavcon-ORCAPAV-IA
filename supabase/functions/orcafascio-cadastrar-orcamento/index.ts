@@ -669,7 +669,11 @@ Deno.serve(async (req: Request) => {
           itemization: c.item_codigo,
           base: fonteToBase(c.fonte),
           base_id: uuidv4(),
-          public_banco_id: isPropria ? c.orcafascio_composition_id ?? '' : '',
+          // Como a tela: public_banco_id vazio também para composição própria;
+          // o Orçafascio acha a composição pelo código dentro da base Emp.
+          // orcafascio_composition_id continua exigido acima (prova de que o
+          // Passo 1 criou a composição no MyBase).
+          public_banco_id: '',
           code: String(codeNormalizado),
           qty: Number(c.quantidade ?? 0),
         });
@@ -777,7 +781,7 @@ Deno.serve(async (req: Request) => {
       // se o Orçafascio descartar o lote por causa deles, o resto do
       // orçamento não vai junto.
       const baseOk = (it: BudgetItem) =>
-        it.kind === 'phase' || it.base === 'MYBASE' || basesAtivas == null || basesAtivas.has(it.base);
+        it.kind === 'phase' || it.base === 'Emp' || basesAtivas == null || basesAtivas.has(it.base);
       const principais = items.filter(baseOk);
       const pendentes = items.filter((it) => !baseOk(it));
       const CHUNK = 300;
@@ -923,7 +927,7 @@ Deno.serve(async (req: Request) => {
         // no MESMO orçamento (confirmado vazio, não duplica) e depois manda
         // cada suspeito sozinho, para que um item ruim só derrube a si mesmo.
         const suspeito = (it: BudgetItem) =>
-          it.kind === 'composition' && (it.base === 'MYBASE' || !(Number(it.qty) > 0));
+          it.kind === 'composition' && (it.base === 'Emp' || !(Number(it.qty) > 0));
         const seguros = items.filter((it) => !suspeito(it));
         const suspeitos = items.filter(suspeito);
         warnings.push(`⚠ O Orçafascio descartou o lote de ${items.length} itens sem avisar.`);

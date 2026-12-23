@@ -17,6 +17,7 @@
 //   {
 //     licitacao_id, credential_id, desconto_percentual,
 //     aceitar_mo_estimada?: boolean,   // obrigatório quando há MO estimada
+//     desconto_linear?: boolean,       // edital exige desconto linear → Ajuste RDC
 //     valor_override?: number,         // só admin, com motivo, ≤ total do edital
 //     motivo_override?: string,
 //     modo_arredondamento?: 'truncar' | 'arredondar'
@@ -53,6 +54,9 @@ interface RequestBody {
   credential_id?: string;
   desconto_percentual?: number;
   aceitar_mo_estimada?: boolean;
+  /** Edital exige desconto linear: desconto sobre o preço inteiro, MO inclusive,
+   * e Ajuste RDC (tipo 4) no Orçafascio. Sem isso: "Somente Preços" (tipo 3). */
+  desconto_linear?: boolean;
   valor_override?: number;
   motivo_override?: string;
   modo_arredondamento?: ModoArredondamento;
@@ -98,6 +102,7 @@ Deno.serve(async (req: Request) => {
     return errorResponse(400, 'desconto_percentual deve ficar entre 0 e 100.');
   }
   const modo: ModoArredondamento = body.modo_arredondamento === 'arredondar' ? 'arredondar' : 'truncar';
+  const descontoLinear = body.desconto_linear === true;
 
   let lockAdquirido = false;
   let propostaId: string | null = null;
@@ -131,7 +136,7 @@ Deno.serve(async (req: Request) => {
     // ---- 1) Licitação e permissões -----------------------------------------
     const { data: lic, error: licErr } = await admin
       .from('licitacoes')
-      .select('id, status, criado_por, revisao_numero, bdi_referencia_edital, orcafascio_orcamento_base_id')
+      .select('id, titulo, status, criado_por, revisao_numero, bdi_referencia_edital, orcafascio_orcamento_base_id')
       .eq('id', licitacaoId)
       .maybeSingle();
     if (licErr || !lic) return errorResponse(404, 'Licitação não encontrada.');
@@ -202,7 +207,7 @@ Deno.serve(async (req: Request) => {
         pu_com_bdi: c.preco_unitario_com_bdi,
         subitens: subsPorComp.get(c.id) ?? [],
       })),
-      { bdiPercentual: bdi, descontoPercentual: desconto, modo },
+      { bdiPercentual: bdi, descontoPercentual: desconto, modo, descontoLinear },
     );
 
     // Tela antiga (ainda publicada até o merge do frontend novo) não tem a
@@ -261,6 +266,7 @@ Deno.serve(async (req: Request) => {
       criado_por: usuario.id,
       detalhe: {
         modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
+        desconto_linear: descontoLinear,
         ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga', valor_enviado_pela_tela: body.valor_proposta ?? null } : {}),
       },
     }).select('id').single();
@@ -278,7 +284,8 @@ Deno.serve(async (req: Request) => {
       }),
     );
 
-    const { budget_id: novoBudgetId } = await copyBudget(ctx, sourceBudgetId);
+    const { budget_id: novoBudgetId } = await copyBudget(ctx, sourceBudgetId,
+      `PROPOSTA READEQUADA ${desconto}% — ${String(lic.titulo ?? '').slice(0, 120)} — rev. ${lic.revisao_numero ?? 1}`);
     budgetCriado = novoBudgetId;
     await admin.from('orcamento_propostas').update({
       status: 'criada', budget_id: novoBudgetId, atualizado_em: new Date().toISOString(),
@@ -297,7 +304,7 @@ Deno.serve(async (req: Request) => {
 
     let ajuste;
     try {
-      ajuste = await ajustarValorEstrito(ctx, novoBudgetId, valorAlvo);
+      ajuste = await ajustarValorEstrito(ctx, novoBudgetId, valorAlvo, { tipo: descontoLinear ? 4 : 3 });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return await falhar(502, msg, { etapa: 'ajustar_valor' });
@@ -321,7 +328,8 @@ Deno.serve(async (req: Request) => {
       valor_aplicado: valorAlvo,
       detalhe: {
         modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
-        url_final: final.url_final, ajuste_location: ajuste.location,
+        url_final: final.url_final, ajuste_location: ajuste.location, desconto_linear: descontoLinear,
+        tipo_ajuste_orcafascio: descontoLinear ? 'Ajuste RDC' : 'Somente Preços',
         ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga' } : {}),
       },
       atualizado_em: new Date().toISOString(),
@@ -346,6 +354,7 @@ Deno.serve(async (req: Request) => {
       metodo,
       desconto_percentual: desconto,
       desconto_efetivo_global_pct: calculo.desconto_efetivo_global_pct,
+      desconto_linear: descontoLinear,
       warnings: calculo.alertas,
       trace_id: traceId,
       proximo_passo: 'Abra o link e confira o total. Depois peça a aprovação a outro usuário (admin ou aprovador).',

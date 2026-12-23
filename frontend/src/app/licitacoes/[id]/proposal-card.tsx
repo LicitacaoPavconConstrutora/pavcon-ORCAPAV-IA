@@ -62,6 +62,9 @@ export function ProposalCard({
     proposta.desconto_percentual != null ? String(proposta.desconto_percentual) : '',
   );
   const [aceitarMo, setAceitarMo] = useState(false);
+  // Padrão: "Somente Preços" (MO fica igual). Marcado só quando o edital exige
+  // desconto linear → Ajuste RDC no Orçafascio, desconto também na MO.
+  const [descontoLinear, setDescontoLinear] = useState(false);
   const [usarOverride, setUsarOverride] = useState(false);
   const [overrideStr, setOverrideStr] = useState('');
   const [motivoOverride, setMotivoOverride] = useState('');
@@ -98,7 +101,7 @@ export function ProposalCard({
     setError(null);
     setAviso(null);
     startTransition(async () => {
-      const r = await calcularProposta(licitacaoId, desconto);
+      const r = await calcularProposta(licitacaoId, desconto, descontoLinear);
       if (r.error) {
         setError(r.error);
         setResult(null);
@@ -117,7 +120,10 @@ export function ProposalCard({
     const alvo = usarOverride ? override : result.total_proposta_com_bdi;
     if (!confirm(
       `Gerar a proposta no Orçafascio por ${formatBRL(alvo)}?\n\n` +
-      '• Copia o orçamento base\n• Aplica "Ajustar valor" até esse total\n' +
+      '• Copia o orçamento base\n' +
+      (descontoLinear
+        ? '• Aplica "Ajustar valor" com Ajuste RDC (desconto linear, mão de obra inclusive) até esse total\n'
+        : '• Aplica "Ajustar valor" com "Somente Preços" (a mão de obra fica igual) até esse total\n') +
       '• Confere se o orçamento abre antes de vincular\n\n' +
       'O Orçafascio distribui o ajuste de forma linear entre os itens: o total bate, ' +
       'a divisão item a item segue o ajuste dele. O detalhamento da regra de MO fica no CSV.',
@@ -128,6 +134,7 @@ export function ProposalCard({
     startTransition(async () => {
       const r = await cadastrarPropostaOrcafascio(licitacaoId, desconto, {
         aceitarMoEstimada: aceitarMo,
+        descontoLinear,
         ...(usarOverride ? { valorOverride: override, motivoOverride: motivoOverride.trim() } : {}),
       });
       if (r.error) {
@@ -311,7 +318,9 @@ export function ProposalCard({
             />
             <span className="text-lg font-semibold text-zinc-900">%</span>
           </div>
-          <p className="text-[11px] text-zinc-500">Só sobre custos que não são mão de obra</p>
+          <p className="text-[11px] text-zinc-500">
+            {descontoLinear ? 'Sobre o preço inteiro, mão de obra inclusive' : 'Só sobre custos que não são mão de obra'}
+          </p>
         </div>
         <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3">
           <p className="text-[11px] uppercase tracking-wide text-emerald-700">Total da proposta</p>
@@ -325,6 +334,22 @@ export function ProposalCard({
           )}
         </div>
       </div>
+
+      <label className="flex cursor-pointer items-start gap-2 rounded-md border border-zinc-300 bg-white p-3 text-xs">
+        <input
+          type="checkbox"
+          checked={descontoLinear}
+          onChange={(e) => { setDescontoLinear(e.target.checked); setResult(null); setAceitarMo(false); }}
+          disabled={isPending || !podeEditar}
+          className="mt-0.5 h-4 w-4"
+        />
+        <span className="text-zinc-800">
+          <strong>O edital exige desconto linear?</strong>{' '}
+          {descontoLinear
+            ? 'Sim: o desconto vale sobre o preço inteiro, mão de obra inclusive, e o Orçafascio usa o Ajuste RDC.'
+            : 'Não (padrão): a mão de obra fica igual e o Orçafascio usa "Somente Preços" (Acórdão 938/2014 TCU).'}
+        </span>
+      </label>
 
       {precisaAceite && (
         <label className="flex cursor-pointer items-start gap-2 rounded-md border border-amber-300 bg-white p-3 text-xs">

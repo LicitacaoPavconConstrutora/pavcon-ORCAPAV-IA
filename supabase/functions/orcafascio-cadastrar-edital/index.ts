@@ -174,20 +174,31 @@ async function upsertPricedResource(
  * EXISTE naquele catálogo ("Resource not found" / "Composition not found") —
  * aí a classe veio trocada da extração e trocar é justamente o conserto.
  */
+/**
+ * Código de INSUMO do SINAPI como o Orçafascio guarda: 8 dígitos com zeros à
+ * esquerda ("4813" → "00004813"). Visto na busca da tela em 23/12/2026
+ * (autocompletar banco=SINAPI classe=insumo: "codigo":"00004813",
+ * "00025399"). Com "4813" a API responde "Resource not found" e o insumo some
+ * da composição — no TESTE BATALHA o conjunto de vôlei (R$ 3.245,90) entrou
+ * com R$ 29,59, só a mão de obra. Composições do SINAPI ficam como vêm.
+ */
+export function codigoInsumo(bank: string, code: string): string {
+  const c = String(code ?? '').trim();
+  return bank.toUpperCase() === 'SINAPI' && /^\d{1,7}$/.test(c) ? c.padStart(8, '0') : c;
+}
+
 function payloadDoItem(it: CompositionItem): Record<string, unknown> {
-  const base = { bank: it.bank, code: it.code, qty: it.qty };
   return it.type === 'composition'
-    ? { ...base, type: 'composition' }
-    : { ...base, is_resource: true };
+    ? { bank: it.bank, code: it.code, qty: it.qty, type: 'composition' }
+    : { bank: it.bank, code: codigoInsumo(it.bank, it.code), qty: it.qty, is_resource: true };
 }
 
 /** O payload do catálogo oposto, usado SÓ quando o Orçafascio responde
  * "not found" — ou seja, quando a classe da extração estava trocada. */
 function payloadCatalogoOposto(it: CompositionItem): Record<string, unknown> {
-  const base = { bank: it.bank, code: it.code, qty: it.qty };
   return it.type === 'composition'
-    ? { ...base, is_resource: true }
-    : { ...base, type: 'composition' };
+    ? { bank: it.bank, code: codigoInsumo(it.bank, it.code), qty: it.qty, is_resource: true }
+    : { bank: it.bank, code: it.code, qty: it.qty, type: 'composition' };
 }
 
 /** O Orçafascio sinaliza "esse item já está na composição" de várias formas:
@@ -255,7 +266,7 @@ Deno.serve(async (req: Request) => {
     // ---- 1) Carrega licitação + composições -----------------------------------
     const { data: licitacao, error: licErr } = await admin
       .from('licitacoes')
-      .select('id, titulo, numero_edital, orgao_licitante, municipio, uf, status')
+      .select('id, titulo, numero_edital, orgao_licitante, municipio, uf, status, bdi_referencia_edital')
       .eq('id', licitacaoId)
       .maybeSingle();
     if (licErr || !licitacao) {
@@ -315,7 +326,7 @@ Deno.serve(async (req: Request) => {
       .limit(1)
       .maybeSingle();
     const cabecalho = ((extr?.json_corrigido ?? extr?.json_extraido) as
-      { cabecalho?: { data_base_descricao?: string; uf?: string; municipio?: string; bases_utilizadas?: string[]; com_desoneracao?: boolean } } | null
+      { cabecalho?: { data_base_descricao?: string; uf?: string; municipio?: string; bases_utilizadas?: string[]; com_desoneracao?: boolean; bdi_percentual?: number | string } } | null
     )?.cabecalho ?? {};
     // Monta versão default MM/AAAA do data_base_descricao
     // Aceita: "fev/26", "02/2026", "fevereiro/2026", "JANEIRO/2026"
@@ -801,11 +812,11 @@ Deno.serve(async (req: Request) => {
     const formatosQueFuncionaram = new Set<string>();
 
     for (const comp of (composicoes as ComposicaoExtraida[])) {
-      // Idempotência: se já tem orcafascio_composition_id, pula
-      if (comp.orcafascio_composition_id) {
-        composicoesPuladas++;
-        continue;
-      }
+      // Composição já cadastrada (orcafascio_composition_id) NÃO é pulada:
+      // findCompositionByCode a reencontra e, mais abaixo, só recebe os
+      // sub-itens que faltam. Rodar o Passo 1 de novo conserta composições
+      // que ficaram incompletas (TESTE BATALHA: insumos SINAPI recusados por
+      // código sem os 8 dígitos ficaram de fora; R$ 115 mil a menos).
 
       // Code da composição no MyBase. Estratégia:
       // 1. SE o edital trouxe um código próprio (comp.codigo, ex: "ADM LOCAL",
@@ -1046,10 +1057,19 @@ Deno.serve(async (req: Request) => {
         // type:'resource' (que funciona pela API — só composição-dentro-de-
         // composição que 500a). O BDI é aplicado depois pelo orçamento, então
         // usamos o preço SEM BDI aqui.
+        // Só PU com BDI na planilha (comum): tira o BDI do edital, senão o
+        // orçamento põe BDI em cima de um preço que já tem BDI (+25%).
+        const bdiFallback = Number(
+          (licitacao as { bdi_referencia_edital?: number | string | null }).bdi_referencia_edital ??
+            cabecalho.bdi_percentual ?? NaN,
+        );
         const precoConhecido = comp.preco_unitario_sem_bdi != null
           ? Number(comp.preco_unitario_sem_bdi)
           : comp.preco_unitario_com_bdi != null
-            ? Number(comp.preco_unitario_com_bdi)
+            ? Math.floor(
+              (Number(comp.preco_unitario_com_bdi) /
+                (1 + (Number.isFinite(bdiFallback) && bdiFallback > 0 ? bdiFallback : 0) / 100)) * 100,
+            ) / 100
             : 0;
         if (precoConhecido > 0) {
           const fallbackCode = `FALLBACK_${codigo}`.slice(0, 50);
@@ -1152,6 +1172,14 @@ Deno.serve(async (req: Request) => {
         // Se ainda assim o Orçafascio recusar, o laço item-a-item mais abaixo
         // captura a falha e gera o mesmo aviso de adição manual — ou seja,
         // nunca ficamos pior do que estávamos.
+        // Preço de fallback criado numa rodada anterior (composição sem
+        // detalhamento no edital): é um resource do MyBase, não de banco
+        // público. Sem isto, ao rodar o Passo 1 de novo ia como OUTROS.
+        if (s.codigo.startsWith('FALLBACK_')) {
+          itemPayloadToSub.set(`MYBASE/${s.codigo}`, s);
+          itemsParaApi.push({ bank: 'MYBASE', code: s.codigo, qty: s.coeficiente, type: 'resource' });
+          continue;
+        }
         if (s.fonte === 'PROPRIA') {
           const aux = auxByOriginalCode.get(s.codigo);
           if (!aux) {
@@ -1194,7 +1222,27 @@ Deno.serve(async (req: Request) => {
           type: s.classe === 'COMPOSICAO' ? 'composition' : 'resource',
         });
       }
-      const items = itemsParaApi;
+      // Composição que já existia com sub-itens: manda só os que faltam.
+      // find_by_code devolve items[] com banco/code; insumo SINAPI vem com
+      // 8 dígitos ("00004813") e o edital com 4 ("4813") — compara sem os
+      // zeros à esquerda.
+      const semZeros = (c: unknown) => String(c ?? '').trim().replace(/^0+(?=\d)/, '');
+      const jaNaComposicao = new Set(
+        ((created as { items?: Array<{ banco?: string; bank?: string; code?: string }> }).items ?? [])
+          .map((i) => `${String(i.banco ?? i.bank ?? '').toUpperCase()}/${semZeros(i.code)}`),
+      );
+      // Resource do MyBase pode voltar com outro nome de banco ("Emp"):
+      // para esses, basta o código.
+      const codigosNaComposicao = new Set([...jaNaComposicao].map((k) => k.slice(k.indexOf('/') + 1)));
+      const reusadaComItens = !foiCriadaAgora && itensJaExistentes > 0;
+      const items = reusadaComItens
+        ? itemsParaApi.filter((i) => i.bank === 'MYBASE'
+          ? !codigosNaComposicao.has(semZeros(i.code))
+          : !jaNaComposicao.has(`${String(i.bank).toUpperCase()}/${semZeros(i.code)}`))
+        : itemsParaApi;
+      if (reusadaComItens && items.length > 0) {
+        console.log(`[cadastrar-edital] ${codigo}: já tinha ${itensJaExistentes} sub-item(ns); faltam ${items.length} — completando`);
+      }
       if (subItensManuais.length > 0) {
         warnings.push(
           `Composição "${codigo}": ${subItensManuais.length} sub-item(ns) PROPRIA sem resource no MyBase — adicione manualmente na UI: ${subItensManuais.join('; ')}`,
@@ -1236,7 +1284,7 @@ Deno.serve(async (req: Request) => {
         // Mesmo code já recebeu sub-items nesta rodada → pula pra evitar
         // duplicação. Conta como sucesso (composição já está OK).
         itensAdicionados += items.length;
-      } else if (items.length > 0 && !foiCriadaAgora && itensJaExistentes > 0) {
+      } else if (reusadaComItens && items.length === 0) {
         // Existe no MyBase com sub-items (de outra licitação ou rodada
         // anterior), e a API conseguiu enumerar items → não duplica.
         itensAdicionados += items.length;

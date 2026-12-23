@@ -285,8 +285,13 @@ async function executar(ctx: Contexto) {
   const nomes = new Map((arquivos ?? []).map((a) => [a.id as string, a.filename_original as string]));
   const totalArquivos = nomes.size || 1;
 
+  // Erro da CONTA do provedor (sem crédito, chave inválida ou sem permissão):
+  // repetir não resolve e cada tentativa ainda gasta chamadas. Para tudo no
+  // primeiro e diz ao usuário o que fazer. Visto em 22/12/2026: o Gemini
+  // respondeu 402 para todos os 48 blocos da Várzea.
+  let erroDeConta: string | null = null;
   const trabalhador = async () => {
-    while (Date.now() - ctx.inicio < PRAZO_NOVO_BLOCO_MS) {
+    while (!erroDeConta && Date.now() - ctx.inicio < PRAZO_NOVO_BLOCO_MS) {
       const { data: b, error } = await admin.rpc('reservar_bloco_extracao', { p_extracao_id: extracaoId, p_travado_min: 7 });
       if (error) throw new Error(`Falha ao reservar bloco: ${error.message}`);
       const bloco = b as Bloco | null;
@@ -296,6 +301,19 @@ async function executar(ctx: Contexto) {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         const st = (e as { status?: number }).status ?? 0;
+        if (st === 401 || st === 402 || st === 403) {
+          const nome = ctx.provider === 'anthropic' ? 'Claude (Anthropic)' : 'Gemini (Google)';
+          erroDeConta = st === 402
+            ? `A API do ${nome} recusou por falta de crédito ou cobrança (HTTP 402). ` +
+              (ctx.provider === 'anthropic'
+                ? 'Adicione crédito no console da Anthropic'
+                : 'Adicione crédito ou reative a cobrança em aistudio.google.com → Billing') +
+              ' e extraia de novo. Nenhuma página foi gravada.'
+            : `A API do ${nome} recusou a chave (HTTP ${st}). Confira a chave cadastrada no OrçaPav e extraia de novo.`;
+          await admin.from('extracao_blocos').update({ status: 'falha', erro: erroDeConta.slice(0, 1000) })
+            .eq('extracao_id', extracaoId).in('status', ['pendente', 'processando']);
+          return;
+        }
         const limite = st === 429 || st >= 500;
         const esgotou = bloco.tentativas >= MAX_TENTATIVAS_BLOCO;
         console.error(`[extracao-edital] bloco ${bloco.id} p${bloco.pagina_inicio}-${bloco.pagina_fim}: ${msg}`);
@@ -309,6 +327,10 @@ async function executar(ctx: Contexto) {
     }
   };
   await Promise.all(Array.from({ length: TRABALHADORES }, trabalhador));
+  if (erroDeConta) {
+    await atualizarProgresso(admin, extracaoId);
+    throw new Error(erroDeConta);
+  }
 
   const { data: blocos } = await admin
     .from('extracao_blocos')

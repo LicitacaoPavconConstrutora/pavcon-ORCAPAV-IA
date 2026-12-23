@@ -114,12 +114,18 @@ export default async function LicitacaoDetailPage({
     codesSet.has(`${(m.fonte_original ?? '').toUpperCase()}/${m.codigo_original ?? ''}`),
   );
 
+  // Linha que só traz o PU com BDI (a maioria dos editais) entra no "sem BDI"
+  // pelo total ÷ (1 + BDI do edital). Antes só somavam as linhas com PU sem
+  // BDI — no TESTE BATALHA, 23 de 53 — e o painel mostrava BDI de 566%.
+  const bdiRef = licitacao.bdi_referencia_edital != null ? Number(licitacao.bdi_referencia_edital) : null;
   let totalComBdi = 0;
   let totalSemBdi = 0;
   for (const l of linhasFinanceiras ?? []) {
     if (l.preco_total != null) totalComBdi += Number(l.preco_total);
     if (l.preco_unitario_sem_bdi != null && l.quantidade != null) {
       totalSemBdi += Number(l.preco_unitario_sem_bdi) * Number(l.quantidade);
+    } else if (l.preco_total != null && bdiRef != null && bdiRef > -100) {
+      totalSemBdi += Number(l.preco_total) / (1 + bdiRef / 100);
     }
   }
   const totalBdi = totalComBdi - totalSemBdi;

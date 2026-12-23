@@ -1113,6 +1113,8 @@ async function carregarItensProposta(licitacaoId: string): Promise<
 export async function calcularProposta(
   licitacaoId: string,
   descontoPercentual: number,
+  /** Edital exige desconto linear: desconta a mão de obra também (Ajuste RDC). */
+  descontoLinear = false,
 ): Promise<PropostaResult> {
   const empty: PropostaResult = {
     bdi_edital: null,
@@ -1143,6 +1145,7 @@ export async function calcularProposta(
     r = calcularPropostaItens(dados.itens, {
       bdiPercentual: dados.bdi,
       descontoPercentual,
+      descontoLinear,
     });
   } catch (e) {
     return { ...empty, bdi_edital: dados.bdi, error: (e as Error).message };
@@ -1177,6 +1180,8 @@ export async function cadastrarPropostaOrcafascio(
   descontoPercentual: number,
   opcoes: {
     aceitarMoEstimada?: boolean;
+    /** Edital exige desconto linear → Ajuste RDC no Orçafascio. */
+    descontoLinear?: boolean;
     valorOverride?: number;
     motivoOverride?: string;
   } = {},
@@ -1225,6 +1230,7 @@ export async function cadastrarPropostaOrcafascio(
       credential_id: cred.id,
       desconto_percentual: descontoPercentual,
       aceitar_mo_estimada: opcoes.aceitarMoEstimada === true,
+      desconto_linear: opcoes.descontoLinear === true,
       ...(opcoes.valorOverride != null
         ? { valor_override: opcoes.valorOverride, motivo_override: opcoes.motivoOverride ?? '' }
         : {}),

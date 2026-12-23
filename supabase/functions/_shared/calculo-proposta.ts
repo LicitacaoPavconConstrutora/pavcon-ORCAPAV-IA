@@ -50,6 +50,10 @@ export interface OpcoesCalculo {
   modo?: ModoArredondamento;
   /** % de mão de obra por banco, usado só quando não há decomposição. */
   pctMoPorBanco?: Record<string, number>;
+  /** Edital exige desconto linear (Ajuste RDC no Orçafascio): o desconto vale
+   * sobre o preço inteiro, mão de obra inclusive. Padrão: false ("Somente
+   * Preços", a MO fica igual — Acórdão 938/2014 TCU). */
+  descontoLinear?: boolean;
 }
 
 export interface ItemResultado {
@@ -185,7 +189,15 @@ export function calcularPropostaItens(
 
   for (const it of itens) {
     const qtd = paraDecimal(it.quantidade);
-    const puSem = paraDecimal(it.pu_sem_bdi);
+    // Sem PU sem BDI na planilha (muitos editais só publicam o PU com BDI —
+    // TESTE BATALHA: 30 de 53 serviços), ele sai do PU com BDI: com ÷ (1+BDI).
+    // Antes virava ZERO e o item inteiro sumia da proposta (R$ 86 mil numa
+    // obra de R$ 478 mil).
+    const semInformado = it.pu_sem_bdi != null && it.pu_sem_bdi !== '';
+    const comInformado = it.pu_com_bdi != null && it.pu_com_bdi !== '';
+    const puSem = semInformado || !comInformado
+      ? paraDecimal(it.pu_sem_bdi)
+      : (paraDecimal(it.pu_com_bdi) * ESCALA * CEM) / fatorBdi;
     const fonte = it.fonte ? String(it.fonte).toUpperCase().trim() : null;
     if (qtd < ZERO || puSem < ZERO) {
       throw new Error(`Item ${it.item_codigo ?? '?'} com quantidade ou preço negativo.`);
@@ -203,7 +215,9 @@ export function calcularPropostaItens(
     let metodo: MetodoMo = 'sem_mo';
     let obs = '';
     const subs = it.subitens ?? [];
-    if (fonte === 'PROPRIA' && subs.length > 0) {
+    if (opcoes.descontoLinear) {
+      obs = 'Desconto linear (exigido pelo edital): aplicado sobre o preço inteiro, mão de obra inclusive.';
+    } else if (fonte === 'PROPRIA' && subs.length > 0) {
       for (const s of subs) {
         if (!ehMaoDeObra(s)) continue;
         mo += (paraDecimal(s.coeficiente) * paraDecimal(s.preco_unitario)) / ESCALA;
