@@ -95,7 +95,7 @@ Deno.serve(async (req) => {
     .gt('expira_em', new Date().toISOString()).maybeSingle();
   if (!tok) return errorResponse(403, 'Proibido.');
 
-  let body: { acao?: string; budget_id?: string; pct?: number };
+  let body: { acao?: string; budget_id?: string; pct?: number; tipo?: number };
   try { body = await req.json(); } catch { return errorResponse(400, 'JSON inválido.'); }
 
   const { data: credWeb } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
@@ -103,7 +103,7 @@ Deno.serve(async (req) => {
   if (!credWeb) return errorResponse(422, 'Sem credencial web do Orçafascio.');
   const { data: adm } = await admin.from('profiles').select('id').eq('role', 'admin').eq('ativo', true).limit(1).maybeSingle();
   const callerUserId = (adm?.id as string) ?? '';
-  const traceId = `teste-${Date.now()}`;
+  const traceId = crypto.randomUUID(); // audit_log_integracoes.trace_id é uuid
   const sessao = await authenticateOrcafascioWeb(admin, credWeb.id, { callerUserId, traceId });
   const ctx = await createContext(admin, sessao, credWeb.id, callerUserId, null, traceId,
     () => authenticateOrcafascioWeb(admin, credWeb.id, { callerUserId, forceRefresh: true, traceId }));
@@ -121,7 +121,7 @@ Deno.serve(async (req) => {
       if (!abre?.ok) return jsonResponse({ ok: false, etapa: 'copia', copia, abre }, 502);
       let ajuste: unknown = null;
       let erroAjuste: unknown = null;
-      try { ajuste = await ajustarValorEstrito(ctx, copia, 0, { pct }); }
+      try { ajuste = await ajustarValorEstrito(ctx, copia, 0, { pct, tipo: body.tipo === 4 ? 4 : 3 }); }
       catch (e) { erroAjuste = { mensagem: e instanceof Error ? e.message : String(e), detalhes: (e as { details?: unknown }).details ?? null }; }
       await esperar(3000);
       const depois = await lerItensBudget(ctx, copia);
@@ -129,7 +129,11 @@ Deno.serve(async (req) => {
         ok: erroAjuste == null, pct, origem, copia,
         link_origem: `${BASE}/orc/orcamentos/${origem}`, link_copia: `${BASE}/orc/orcamentos/${copia}`,
         total_origem: antes.total_com_bdi, total_copia: depois.total_com_bdi,
+        tipo_ajuste: body.tipo === 4 ? '4 — Ajuste RDC (desconta tudo, inclusive mão de obra)' : '3 — Somente Preços (mão de obra fica igual, Acórdão 938/2014 TCU)',
         alvo_exato: antes.total_com_bdi != null ? Math.round(antes.total_com_bdi * (1 - pct / 100) * 100) / 100 : null,
+        desconto_efetivo_pct: antes.total_com_bdi && depois.total_com_bdi != null
+          ? Math.round((1 - depois.total_com_bdi / antes.total_com_bdi) * 10000) / 100 : null,
+        trace_id: traceId,
         itens_origem: { etapas: antes.etapas, composicoes: antes.composicoes },
         itens_copia: { etapas: depois.etapas, composicoes: depois.composicoes },
         ajuste, erro_ajuste: erroAjuste,

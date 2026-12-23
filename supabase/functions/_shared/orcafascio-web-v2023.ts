@@ -806,8 +806,12 @@ export async function ajustarValorEstrito(
   budgetId: string,
   valorFinal: number,
   /** pct: usa "Descontar X%" da própria tela (report_pct=true) em vez de valor
-   * absoluto; valorFinal é ignorado e o alvo vira total atual × (1 − pct/100). */
-  opcoes: { pct?: number } = {},
+   * absoluto; valorFinal é ignorado.
+   * tipo: 3 = "Somente Preços" (padrão; não mexe nos insumos de mão de obra,
+   * Acórdão 938/2014 TCU), 4 = "Ajuste RDC" (mexe em tudo, inclusive MO).
+   * Com tipo 3 e pct, o total cai MENOS que pct% (a MO fica igual): o alvo
+   * exato não é conhecido antes, então a conferência é "caiu, e no máximo pct%". */
+  opcoes: { pct?: number; tipo?: 3 | 4 } = {},
 ): Promise<ResultadoAjuste> {
   const base = `/v2023/orc/orcamentos/${budgetId}`;
   const erro = (status: number, msg: string, details: unknown) =>
@@ -820,7 +824,8 @@ export async function ajustarValorEstrito(
   const totalAntes = totalDaPagina(p1.texto);
   let form = lerFormulario(p1.texto, 'ajustar_valor_passo');
   if (!form) throw erro(200, 'o formulário do passo 1 não veio na página', { trecho: p1.texto.slice(0, 300) });
-  definirCampo(form, 'type', '3');
+  const tipo = opcoes.tipo ?? 3;
+  definirCampo(form, 'type', String(tipo));
   if (opcoes.pct != null) {
     if (totalAntes == null) throw erro(200, 'não li o total atual no passo 1', { trecho: p1.texto.slice(0, 300) });
     valorFinal = Math.round(totalAntes * (1 - opcoes.pct / 100) * 100) / 100;
@@ -862,7 +867,13 @@ export async function ajustarValorEstrito(
   const depois = await getCru(ctx, `${base}/ajustar_valor_passo_1`);
   const totalDepois = depois.status === 200 ? totalDaPagina(depois.texto) : null;
   const tolerancia = Math.max(1, valorFinal * 0.005);
-  if (totalDepois == null || Math.abs(totalDepois - valorFinal) > tolerancia) {
+  // Percentual com "Somente Preços": a MO não muda, então o total fica entre
+  // o alvo cheio (tudo com pct%) e o total de antes.
+  const pctSemMo = opcoes.pct != null && tipo === 3 && totalAntes != null;
+  const fora = totalDepois == null || (pctSemMo
+    ? !(totalDepois < totalAntes! - 0.005 && totalDepois >= valorFinal - tolerancia)
+    : Math.abs(totalDepois - valorFinal) > tolerancia);
+  if (fora) {
     throw erro(200, `o total ficou em ${totalDepois == null ? '?' : precoBR(totalDepois)} (antes ${totalAntes == null ? '?' : precoBR(totalAntes)}, alvo ${precoBR(valorFinal)})`, { passos, total_antes: totalAntes, total_depois: totalDepois });
   }
   return { ...ultima, texto: ultima.texto.slice(0, 300), passos, total_antes: totalAntes, total_depois: totalDepois };
