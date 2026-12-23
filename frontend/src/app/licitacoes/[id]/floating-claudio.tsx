@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState, useTransition } from 'react';
 import { analisarLicitacao, ignorarDiagnostico, marcarResolvido } from '@/lib/agente/actions';
 import {
+  ajustarInicialAoOrgao,
   definirDataBase,
   executarAutoFix,
   forcarTotalOrcamentoBase,
@@ -171,7 +172,19 @@ export function FloatingClaudio({ licitacaoId }: Props) {
         // corrigindo..." pra usuário saber o que tá rolando.
         const sessionKey = `orcapav_autofix_${licitacaoId}`;
         const jaRodou = typeof window !== 'undefined' && sessionStorage.getItem(sessionKey);
-        if (!jaRodou && diags.length > 0 && diags.some((d) => d.severidade === 'erro' || d.severidade === 'aviso')) {
+        // Só chama a IA quando há algo que ela sabe corrigir sozinha. Antes ela
+        // rodava com qualquer aviso e devolvia mensagem que não ajudava.
+        const CORRIGIVEIS_PELA_IA = new Set(['codes_descontinuados', 'codes_adaptados_nao_reclassificados']);
+
+        // Proposta inicial acima do valor do órgão: o agente ajusta sozinho
+        // (uma vez por sessão do navegador para esta licitação).
+        const chaveTeto = `orcapav_teto_orgao_${licitacaoId}`;
+        const diagTeto = diags.find((d) => d.tipo === 'inicial_acima_do_orgao');
+        if (diagTeto && typeof window !== 'undefined' && !sessionStorage.getItem(chaveTeto)) {
+          sessionStorage.setItem(chaveTeto, '1');
+          setTimeout(() => window.dispatchEvent(new CustomEvent('orcapav:ajustar-orgao')), 500);
+        }
+        if (!jaRodou && diags.some((d) => CORRIGIVEIS_PELA_IA.has(d.tipo))) {
           if (typeof window !== 'undefined') sessionStorage.setItem(sessionKey, '1');
           // Pequeno delay pra UI montar antes
           setTimeout(() => disparoAutoFixSilencioso(), 800);
@@ -221,6 +234,30 @@ export function FloatingClaudio({ licitacaoId }: Props) {
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [historico, chatPensando]);
+
+  // O agente traz a proposta inicial para dentro do valor do órgão e atualiza
+  // a calculadora da readequada (evento ouvido pelo quadro da proposta).
+  function ajustarAoOrgao() {
+    setErro(null);
+    setSucesso('Ajustando a proposta inicial no Orçafascio para o valor do órgão…');
+    startTransition(async () => {
+      const r = await ajustarInicialAoOrgao(licitacaoId);
+      if (r.error) {
+        setSucesso(null);
+        setErro(`Não consegui ajustar a proposta inicial: ${r.error}`);
+      } else {
+        setSucesso(r.mensagem ?? 'Proposta inicial ajustada.');
+        window.dispatchEvent(new CustomEvent('orcapav:reconferir-inicial'));
+      }
+      const ar = await analisarLicitacao(licitacaoId);
+      if (ar.diagnosticos) setDiagnosticos(ar.diagnosticos as Diagnostico[]);
+    });
+  }
+  useEffect(() => {
+    const h = () => ajustarAoOrgao();
+    window.addEventListener('orcapav:ajustar-orgao', h);
+    return () => window.removeEventListener('orcapav:ajustar-orgao', h);
+  });
 
   function recarregar() {
     setErro(null);
@@ -677,6 +714,24 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                             className="ds-btn ds-btn-p ds-btn-sm"
                           >
                             {formAberto[d.id] ? '✕ Fechar' : d.acao_acionavel.label}
+                          </button>
+                        )}
+                        {d.acao_acionavel?.tipo === 'ajustar_inicial_orgao' && (
+                          <button onClick={ajustarAoOrgao} disabled={isPending} className="ds-btn ds-btn-p ds-btn-sm">
+                            {isPending ? 'Ajustando…' : d.acao_acionavel.label}
+                          </button>
+                        )}
+                        {d.acao_acionavel?.tipo === 'reconferir_inicial' && (
+                          <button
+                            onClick={() => {
+                              // Relê o Orçafascio aqui e avisa a calculadora da readequada.
+                              window.dispatchEvent(new CustomEvent('orcapav:reconferir-inicial'));
+                              recarregar();
+                            }}
+                            disabled={isPending}
+                            className="ds-btn ds-btn-p ds-btn-sm"
+                          >
+                            {d.acao_acionavel.label}
                           </button>
                         )}
                         {d.acao_acionavel?.tipo === 'forcar_total_inline' && (

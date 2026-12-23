@@ -39,3 +39,13 @@ trata. Ao mudar uma integração, confira aqui antes.
   (orçamento de teste completo), `desconto` (cópia + ajuste), `propria`
   (lê composição do MyBase), `insumo_proprio` (lê insumo), `preco_insumo`
   (grava preço de um insumo e confere).
+
+## Proposta readequada sobre a proposta inicial (23/12/2026)
+
+- **Regra Pavcon:** a "proposta inicial" é o orçamento base cadastrado no Orçafascio (Passo 2). A readequada é uma cópia dele, com o desconto aplicado em cima dele, e não da planilha do edital.
+- **`lista_de_itens`:** traz por item `qty`, `price` (PU sem BDI), `price_type_mdo` (MO do PU, sem BDI), `pct_bdi_applied`, `price_plus_bdi` e `total_price_plus_bdi`. No topo, `prices.price_type_mdo` é a MO do orçamento **com BDI**.
+- **"Somente Preços" com percentual (`report_pct=true`):** aplica X% só no que não é mão de obra; a MO de cada item fica idêntica. É o modo que o OrçaPav usa quando o desconto tem até 2 casas.
+- **"Somente Preços" com valor absoluto:** o Orçafascio calcula (antes − alvo)/antes sobre o TOTAL e aplica esse percentual só no que não é MO, então o total cai menos que o pedido. Na Batalha, pediu 443.542,84 e ficou em 452.961,99. Para lance ou valor fixo, o OrçaPav pede um valor já corrigido pela parte descontável e confere em passadas.
+- **Campo `pct`:** formatado com 2 casas (`7,33`).
+- **Prévia (`_shared/proposta-sobre-inicial.ts`):** PU novo = MO + (PU − MO) × (1 − p), arredondado em 2 casas; com BDI, truncado. Na Batalha, a prévia ficou a R$ 1,17 do Orçafascio; no orçamento de teste, a R$ 23 (arredondamento insumo a insumo dentro das composições). O valor gravado é sempre o lido no Orçafascio depois do ajuste.
+- **Testes:** `tests/proposta-sobre-inicial.test.mjs`, com os dados reais em `tests/fixtures/`.

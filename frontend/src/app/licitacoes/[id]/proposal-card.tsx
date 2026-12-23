@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useEffect, useRef, useState, useTransition } from 'react';
 import { formatBRL } from '@/lib/utils';
 import {
   abrirNovaRevisao,
@@ -73,14 +73,26 @@ export function ProposalCard({
   const [error, setError] = useState<string | null>(null);
   const [errorUrl, setErrorUrl] = useState<string | null>(null);
   const [valorAlvoStr, setValorAlvoStr] = useState('');
+  // Valor exato pedido (ex.: lance final); quando definido, o servidor acha o %.
+  const [valorAlvoUsado, setValorAlvoUsado] = useState<number | null>(null);
   const [aviso, setAviso] = useState<string | null>(null);
   const [result, setResult] = useState<PropostaResult | null>(null);
   const [showTable, setShowTable] = useState(false);
+  const [mostrarIguais, setMostrarIguais] = useState(false);
   const [cadastro, setCadastro] = useState<{
     budget_url?: string;
     valor_aplicado?: number;
     warnings?: string[];
   } | null>(null);
+
+  // "Já ajustei" (aqui ou no agente): relê a proposta inicial no Orçafascio e
+  // atualiza a calculadora com o mesmo desconto (ou 1% só para conferir).
+  const reconferirRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    const h = () => reconferirRef.current();
+    window.addEventListener('orcapav:reconferir-inicial', h);
+    return () => window.removeEventListener('orcapav:reconferir-inicial', h);
+  }, []);
 
   const role = usuario?.role ?? '';
   const isAdmin = role === 'admin';
@@ -90,54 +102,78 @@ export function ProposalCard({
   const desconto = parseNumero(descontoStr);
   const descontoValido = Number.isFinite(desconto) && desconto > 0 && desconto < 100;
   const override = parseNumero(overrideStr);
+  const totalInicial = result?.total_edital_com_bdi ?? null;
   const overrideValido = !usarOverride ||
-    (Number.isFinite(override) && override > 0 && override <= totalEdital && motivoOverride.trim().length >= 10);
+    (Number.isFinite(override) && override > 0 && override <= (totalInicial ?? totalEdital) && motivoOverride.trim().length >= 10);
   const precisaAceite = result?.requer_aceite_mo_estimada === true;
 
   const propostaVerificada = ultimaProposta?.status === 'verificada' &&
     ultimaProposta.budget_id === proposta.orcafascio_proposta_budget_id;
   const fuiEuQueGerei = ultimaProposta?.criado_por === usuario?.id;
 
-  function handleCalc(pct: number = desconto) {
-    if (!(Number.isFinite(pct) && pct > 0 && pct < 100)) return;
+  function handleCalc(pct: number = desconto, alvo: number | null = null) {
+    if (alvo == null && !(Number.isFinite(pct) && pct > 0 && pct < 100)) return;
     setError(null);
+    setErrorUrl(null);
     setAviso(null);
+    setValorAlvoUsado(alvo);
     startTransition(async () => {
-      const r = await calcularProposta(licitacaoId, pct, descontoLinear);
+      const r = await calcularProposta(licitacaoId, pct, descontoLinear, alvo ?? undefined);
       if (r.error) {
         setError(r.error);
         setResult(null);
+        setValorAlvoUsado(null);
       } else {
         setResult(r);
+        if (alvo != null) setDescontoStr(r.desconto_solicitado_pct.toFixed(4).replace('.', ','));
         setAceitarMo(false);
         setShowTable(true);
       }
     });
   }
 
+  useEffect(() => {
+    reconferirRef.current = () => {
+      if (valorAlvoUsado != null) handleCalc(desconto, valorAlvoUsado);
+      else handleCalc(descontoValido ? desconto : 1);
+    };
+  });
+
+  // Ao abrir a página, já lê a proposta inicial no Orçafascio e compara com o
+  // órgão: ninguém precisa clicar para ver o que está acima.
+  useEffect(() => {
+    if (status !== 'fase1_concluida' || !orcamentoBaseId) return;
+    const t = setTimeout(() => reconferirRef.current(), 0);
+    return () => clearTimeout(t);
+  }, [status, orcamentoBaseId]);
+
+  // Só mostra totais da proposta quando há um desconto (ou valor) escolhido;
+  // a leitura automática usa 1% apenas para trazer a proposta inicial.
+  const mostrarProposta = result != null &&
+    (valorAlvoUsado != null || (descontoValido && Math.abs(result.desconto_solicitado_pct - desconto) < 1e-9));
+
   function handleCadastrar() {
-    if (!result || !descontoValido || !orcamentoBaseId) return;
+    if (!result || !(descontoValido || valorAlvoUsado != null) || !orcamentoBaseId) return;
     if (precisaAceite && !aceitarMo) return;
     if (!overrideValido) return;
     const alvo = usarOverride ? override : result.total_proposta_com_bdi;
     if (!confirm(
       `Gerar a proposta no Orçafascio por ${formatBRL(alvo)}?\n\n` +
-      '• Copia o orçamento base\n' +
+      '• Copia a proposta inicial (orçamento base no Orçafascio)\n' +
       (descontoLinear
         ? '• Aplica "Ajustar valor" com Ajuste RDC (desconto linear, mão de obra inclusive) até esse total\n'
         : '• Aplica "Ajustar valor" com "Somente Preços" (a mão de obra fica igual) até esse total\n') +
       '• Confere se o orçamento abre antes de vincular\n\n' +
-      'O Orçafascio distribui o ajuste de forma linear entre os itens: o total bate, ' +
-      'a divisão item a item segue o ajuste dele. O detalhamento da regra de MO fica no CSV.',
+      'O valor final gravado é o que o Orçafascio mostrar depois do ajuste.',
     )) return;
     setError(null);
     setErrorUrl(null);
     setAviso(null);
     setCadastro(null);
     startTransition(async () => {
-      const r = await cadastrarPropostaOrcafascio(licitacaoId, desconto, {
-        aceitarMoEstimada: aceitarMo,
+      const r = await cadastrarPropostaOrcafascio(licitacaoId, result.desconto_solicitado_pct, {
         descontoLinear,
+        ...(valorAlvoUsado != null && !usarOverride ? { valorAlvo: valorAlvoUsado } : {}),
         ...(usarOverride ? { valorOverride: override, motivoOverride: motivoOverride.trim() } : {}),
       });
       if (r.error) {
@@ -183,10 +219,10 @@ export function ProposalCard({
   }
 
   function handleExportCsv() {
-    if (!descontoValido) return;
+    if (!result) return;
     setError(null);
     startTransition(async () => {
-      const r = await exportPropostaCSV(licitacaoId, desconto);
+      const r = await exportPropostaCSV(licitacaoId, result.desconto_solicitado_pct, descontoLinear, valorAlvoUsado ?? undefined);
       if (r.error || !r.csv || !r.filename) {
         setError(r.error ?? 'CSV vazio.');
         return;
@@ -281,13 +317,10 @@ export function ProposalCard({
     : null;
   const SUGESTOES = [3, 5, 8, 10, 12, 15, 20];
   const valorAlvo = parseNumero(valorAlvoStr);
-  const pctParaAlvo = result && Number.isFinite(valorAlvo) && valorAlvo > 0 && result.custo_outros_descontavel > 0
-    ? ((result.total_edital_com_bdi - valorAlvo) / result.custo_outros_descontavel) * 100
-    : null;
+  const valorAlvoValido = Number.isFinite(valorAlvo) && valorAlvo > 0;
   function escolherPct(p: number) {
-    const arred = Math.round(p * 10000) / 10000;
-    setDescontoStr(String(arred).replace('.', ','));
-    handleCalc(arred);
+    setDescontoStr(String(p).replace('.', ','));
+    handleCalc(p);
   }
 
   // ---------------------------------------------------------------------------
@@ -300,9 +333,9 @@ export function ProposalCard({
           Proposta readequada — revisão {revisaoNumero}
         </h2>
         <p className="mt-1 text-xs text-amber-800">
-          BDI da proposta = BDI do edital. O desconto <strong>não incide sobre a mão de obra</strong>:
-          nas composições próprias com subitens a MO é calculada; nas demais é estimada pela média
-          do banco e você precisa confirmar a estimativa. Valores truncados em 2 casas, item a item.
+          A readequada parte da <strong>proposta inicial</strong> (o orçamento base cadastrado no
+          Orçafascio). O desconto <strong>não incide sobre a mão de obra</strong>, que é a separada pelo
+          próprio Orçafascio em cada item. O valor final é o que o Orçafascio mostrar depois do ajuste.
         </p>
       </div>
 
@@ -314,16 +347,19 @@ export function ProposalCard({
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="rounded-md border border-amber-200 bg-white p-3">
-          <p className="text-[11px] uppercase tracking-wide text-zinc-500">Total do edital</p>
+          <p className="text-[11px] uppercase tracking-wide text-zinc-500">Proposta inicial (Orçafascio)</p>
           <p className="mt-1 text-lg font-semibold text-zinc-900">
-            {formatBRL(result?.total_edital_com_bdi ?? totalEdital)}
+            {totalInicial != null ? formatBRL(totalInicial) : '— calcule para ler'}
           </p>
+          <p className="text-[11px] text-zinc-500">Edital (planilha): {formatBRL(totalEdital)}</p>
           <p className="text-[11px] text-zinc-500">
             BDI: {bdiEdital != null ? `${bdiEdital.toFixed(2)}%` : 'não informado'}
           </p>
-          {result && Math.abs(result.total_edital_com_bdi - totalEdital) >= 0.01 && (
-            <p className="text-[11px] text-zinc-500" title="Soma de PU × quantidade com o PU truncado em 2 casas, item a item, como no Orçafascio.">
-              Planilha: {formatBRL(totalEdital)} · diferença {formatBRL(result.total_edital_com_bdi - totalEdital)} (arredondamento item a item)
+          {totalInicial != null && Math.abs(totalInicial - totalEdital) >= 0.01 && (
+            <p className={`text-[11px] font-medium ${totalInicial > totalEdital ? 'text-red-700' : 'text-emerald-700'}`}>
+              {totalInicial > totalEdital
+                ? `${formatBRL(totalInicial - totalEdital)} acima do valor do órgão`
+                : `${formatBRL(totalEdital - totalInicial)} abaixo do valor do órgão`}
             </p>
           )}
         </div>
@@ -337,7 +373,7 @@ export function ProposalCard({
               type="text"
               inputMode="decimal"
               value={descontoStr}
-              onChange={(e) => { setDescontoStr(e.target.value); setResult(null); }}
+              onChange={(e) => { setDescontoStr(e.target.value); setValorAlvoUsado(null); }}
               disabled={isPending || !podeEditar}
               placeholder="ex.: 10"
               className="w-24 rounded border border-zinc-300 px-2 py-1 text-lg font-semibold text-zinc-900 focus:border-amber-500 focus:outline-none disabled:opacity-50"
@@ -345,15 +381,17 @@ export function ProposalCard({
             <span className="text-lg font-semibold text-zinc-900">%</span>
           </div>
           <p className="text-[11px] text-zinc-500">
-            {descontoLinear ? 'Sobre o preço inteiro, mão de obra inclusive' : 'Só sobre custos que não são mão de obra'}
+            {valorAlvoUsado != null
+              ? `Calculado para chegar a ${formatBRL(valorAlvoUsado)}`
+              : descontoLinear ? 'Sobre o preço inteiro, mão de obra inclusive' : 'Só sobre custos que não são mão de obra'}
           </p>
         </div>
         <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3">
           <p className="text-[11px] uppercase tracking-wide text-emerald-700">Total da proposta</p>
           <p className="mt-1 text-lg font-semibold text-emerald-900">
-            {result ? formatBRL(result.total_proposta_com_bdi) : '—'}
+            {mostrarProposta ? formatBRL(result.total_proposta_com_bdi) : '—'}
           </p>
-          {result && (
+          {mostrarProposta && (
             <p className="text-[11px] text-emerald-700">
               Economia: {formatBRL(result.economia)} ({result.desconto_efetivo_global_pct.toFixed(2)}% efetivo)
             </p>
@@ -365,7 +403,7 @@ export function ProposalCard({
         <input
           type="checkbox"
           checked={descontoLinear}
-          onChange={(e) => { setDescontoLinear(e.target.checked); setResult(null); setAceitarMo(false); }}
+          onChange={(e) => { setDescontoLinear(e.target.checked); setResult(null); setAceitarMo(false); setValorAlvoUsado(null); }}
           disabled={isPending || !podeEditar}
           className="mt-0.5 h-4 w-4"
         />
@@ -376,6 +414,93 @@ export function ProposalCard({
             : 'Não (padrão): a mão de obra fica igual e o Orçafascio usa "Somente Preços" (Acórdão 938/2014 TCU).'}
         </span>
       </label>
+
+      {result?.comparacao_edital && (() => {
+        const c = result.comparacao_edital;
+        const acima = c.itens.filter((i) => i.diferenca > 0);
+        const lista = mostrarIguais ? c.itens : acima;
+        return (
+          <div className={`space-y-2 rounded-md border p-3 text-xs ${c.acima_do_orgao ? 'border-red-300 bg-red-50' : 'border-emerald-300 bg-emerald-50'}`}>
+            <p className={`font-semibold ${c.acima_do_orgao ? 'text-red-900' : 'text-emerald-900'}`}>
+              {c.acima_do_orgao
+                ? `Proposta inicial ${formatBRL(c.diferenca)} ACIMA do valor do órgão (${formatBRL(c.total_inicial)} × ${formatBRL(c.total_edital)}).`
+                : `Proposta inicial dentro do valor do órgão (${formatBRL(c.total_inicial)} × ${formatBRL(c.total_edital)}).`}
+            </p>
+            {c.acima_do_orgao && (
+              <>
+                <p className="text-red-900">
+                  O valor do órgão é o máximo para a contratação. O agente do OrçaPav ajusta sozinho a proposta inicial
+                  no Orçafascio para ficar igual ou abaixo dele, sem mexer na mão de obra, e atualiza esta calculadora.
+                  Abaixo, os itens que estão acima, do maior para o menor.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('orcapav:ajustar-orgao'))}
+                  disabled={isPending}
+                  className="ds-btn ds-btn-p ds-btn-sm"
+                >
+                  Ajustar agora para o valor do órgão
+                </button>
+                <label className="flex cursor-pointer items-center gap-2 rounded border border-red-300 bg-white px-2 py-1.5 font-medium text-red-900">
+                  <input
+                    type="checkbox"
+                    checked={isPending}
+                    onChange={(e) => { if (e.target.checked) reconferirRef.current(); }}
+                    disabled={isPending}
+                    className="h-4 w-4"
+                  />
+                  {isPending ? 'Lendo o Orçafascio…' : 'Alguém ajustou itens direto no Orçafascio — conferir de novo'}
+                </label>
+              </>
+            )}
+            {c.itens.length > 0 && (
+              <>
+                <div className="overflow-x-auto rounded border border-zinc-200 bg-white">
+                  <table className="min-w-full text-[11px]">
+                    <thead className="bg-zinc-50 text-left text-zinc-600">
+                      <tr>
+                        <th className="px-2 py-1 font-medium">Item</th>
+                        <th className="px-2 py-1 font-medium">Descrição</th>
+                        <th className="px-2 py-1 text-right font-medium">Qtd edital</th>
+                        <th className="px-2 py-1 text-right font-medium">Qtd Orçafascio</th>
+                        <th className="px-2 py-1 text-right font-medium">PU órgão</th>
+                        <th className="px-2 py-1 text-right font-medium">PU inicial</th>
+                        <th className="px-2 py-1 text-right font-medium">Diferença</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100">
+                      {lista.map((i) => (
+                        <tr key={i.item_codigo} className={i.diferenca > 0 ? 'bg-red-50/60' : ''}>
+                          <td className="px-2 py-1 font-mono">{i.item_codigo}</td>
+                          <td className="max-w-xs truncate px-2 py-1" title={i.descricao}>
+                            {i.situacao === 'so_no_edital' ? '⚠ não está no Orçafascio — ' : i.situacao === 'so_no_orcafascio' ? '⚠ não está no edital — ' : ''}
+                            {i.descricao}
+                          </td>
+                          <td className={`px-2 py-1 text-right ${i.qtd_edital != null && i.qtd_inicial != null && Math.abs(i.qtd_edital - i.qtd_inicial) > 0.0001 ? 'font-semibold text-red-700' : ''}`}>
+                            {i.qtd_edital?.toLocaleString('pt-BR', { maximumFractionDigits: 4 }) ?? '—'}
+                          </td>
+                          <td className={`px-2 py-1 text-right ${i.qtd_edital != null && i.qtd_inicial != null && Math.abs(i.qtd_edital - i.qtd_inicial) > 0.0001 ? 'font-semibold text-red-700' : ''}`}>
+                            {i.qtd_inicial?.toLocaleString('pt-BR', { maximumFractionDigits: 4 }) ?? '—'}
+                          </td>
+                          <td className="px-2 py-1 text-right">{i.pu_edital != null ? formatBRL(i.pu_edital) : '—'}</td>
+                          <td className="px-2 py-1 text-right">{i.pu_inicial != null ? formatBRL(i.pu_inicial) : '—'}</td>
+                          <td className={`px-2 py-1 text-right font-semibold ${i.diferenca > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                            {i.diferenca > 0 ? '+' : ''}{formatBRL(i.diferenca)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <label className="flex items-center gap-1 text-zinc-700">
+                  <input type="checkbox" checked={mostrarIguais} onChange={(e) => setMostrarIguais(e.target.checked)} />
+                  Mostrar também os itens abaixo do órgão ({c.itens.length - acima.length})
+                </label>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {podeEditar && bdiEdital != null && (
         <div className="space-y-2 rounded-md border border-zinc-300 bg-white p-3 text-xs">
@@ -411,17 +536,10 @@ export function ProposalCard({
               placeholder="R$"
               className="w-36 rounded border border-zinc-300 px-2 py-1"
             />
-            {!result && valorAlvoStr && <span className="text-zinc-500">Calcule uma vez com qualquer % para o OrçaPav achar o desconto.</span>}
-            {pctParaAlvo != null && (
-              pctParaAlvo > 0 && pctParaAlvo < 100 ? (
-                <button type="button" onClick={() => escolherPct(pctParaAlvo)} disabled={isPending}
-                  className="rounded-md border border-amber-500 bg-amber-100 px-2 py-1 font-medium text-amber-900 hover:bg-amber-200 disabled:opacity-50">
-                  Usar {pctParaAlvo.toFixed(4).replace('.', ',')}%
-                </button>
-              ) : (
-                <span className="text-red-700">Valor fora do alcance sem mexer na mão de obra.</span>
-              )
-            )}
+            <button type="button" onClick={() => handleCalc(desconto, valorAlvo)} disabled={isPending || !valorAlvoValido}
+              className="rounded-md border border-amber-500 bg-amber-100 px-2 py-1 font-medium text-amber-900 hover:bg-amber-200 disabled:opacity-50">
+              Calcular para este valor
+            </button>
           </div>
           {!result && <p className="text-[10px] text-zinc-500">Clique num percentual para calcular; depois aparecem os totais de cada sugestão.</p>}
         </div>
@@ -468,7 +586,7 @@ export function ProposalCard({
               />
               {!overrideValido && (
                 <p className="text-red-700 md:col-span-3">
-                  Valor deve ser maior que zero e no máximo {formatBRL(totalEdital)}, com motivo.
+                  Valor deve ser maior que zero e no máximo {formatBRL(totalInicial ?? totalEdital)}, com motivo.
                 </p>
               )}
             </div>
@@ -491,7 +609,7 @@ export function ProposalCard({
       <div className="flex flex-wrap items-center gap-2">
         <button
           onClick={() => handleCalc()}
-          disabled={isPending || !descontoValido || bdiEdital == null}
+          disabled={isPending || !descontoValido || !orcamentoBaseId}
           className="ds-btn ds-btn-p"
         >
           {isPending ? 'Processando…' : 'Calcular proposta'}
@@ -506,7 +624,7 @@ export function ProposalCard({
         {podeEditar && (
           <button
             onClick={handleCadastrar}
-            disabled={isPending || !result || !orcamentoBaseId || (precisaAceite && !aceitarMo) || !overrideValido}
+            disabled={isPending || !mostrarProposta || !orcamentoBaseId || !overrideValido}
             title={!orcamentoBaseId ? 'Cadastre o orçamento base primeiro' : undefined}
             className="ds-btn ds-btn-p"
           >
@@ -570,7 +688,7 @@ export function ProposalCard({
         </div>
       )}
 
-      {result && (
+      {mostrarProposta && (
         <div className="space-y-3 rounded-md border border-amber-200 bg-white p-4 text-sm">
           <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs md:grid-cols-4">
             <div>
@@ -609,8 +727,8 @@ export function ProposalCard({
                     <th className="px-2 py-1.5 font-medium">Descrição</th>
                     <th className="px-2 py-1.5 font-medium">Fonte</th>
                     <th className="px-2 py-1.5 text-right font-medium">Qtd</th>
-                    <th className="px-2 py-1.5 text-right font-medium">PU edital</th>
-                    <th className="px-2 py-1.5 text-right font-medium">Total edital</th>
+                    <th className="px-2 py-1.5 text-right font-medium">PU inicial</th>
+                    <th className="px-2 py-1.5 text-right font-medium">Total inicial</th>
                     <th className="px-2 py-1.5 text-right font-medium">% MO</th>
                     <th className="px-2 py-1.5 text-right font-medium">PU proposta</th>
                     <th className="px-2 py-1.5 text-right font-medium">Total proposta</th>
@@ -654,7 +772,7 @@ export function ProposalCard({
                 </tfoot>
               </table>
               <p className="mt-2 text-[10px] text-zinc-500">
-                Fonte em verde = MO calculada pelos subitens; em amarelo = MO estimada pela média do banco.
+                % MO = mão de obra do item no Orçafascio (fica igual na proposta, exceto com desconto linear).
               </p>
             </div>
           </details>

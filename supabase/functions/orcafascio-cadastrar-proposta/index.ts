@@ -1,9 +1,11 @@
 // =============================================================================
 // Edge Function: orcafascio-cadastrar-proposta
 // =============================================================================
-// Cria a PROPOSTA READEQUADA no Orçafascio:
-//   1. calcula o valor da proposta NO SERVIDOR (módulo único calculo-proposta),
-//      a partir dos itens extraídos; o cliente não manda mais o valor;
+// Cria a PROPOSTA READEQUADA no Orçafascio a partir da PROPOSTA INICIAL
+// (o orçamento base cadastrado no Orçafascio, Passo 2):
+//   1. lê os itens da proposta inicial no Orçafascio e calcula a prévia
+//      (proposta-sobre-inicial.ts): desconto só no que não é mão de obra, com a
+//      MO que o próprio Orçafascio separa; { previa: true } para só aqui;
 //   2. copia o orçamento base;
 //   3. confere que a cópia abre (200 + página do próprio orçamento);
 //   4. aplica "Ajustar valor" exigindo o 302 de sucesso do Orçafascio;
@@ -16,11 +18,11 @@
 // Body (JSON):
 //   {
 //     licitacao_id, credential_id, desconto_percentual,
-//     aceitar_mo_estimada?: boolean,   // obrigatório quando há MO estimada
+//     previa?: boolean,                // só calcula, não grava nada
+//     valor_alvo?: number,             // chegar a um valor (ex.: lance final)
 //     desconto_linear?: boolean,       // edital exige desconto linear → Ajuste RDC
 //     valor_override?: number,         // só admin, com motivo, ≤ total do edital
 //     motivo_override?: string,
-//     modo_arredondamento?: 'truncar' | 'arredondar'
 //   }
 // =============================================================================
 
@@ -40,26 +42,31 @@ import {
   ajustarValorEstrito,
   copyBudget,
   createContext,
+  lerListaDeItensJson,
   OrcafascioV2023Error,
   verificarBudgetAbre,
 } from '../_shared/orcafascio-web-v2023.ts';
 import {
-  calcularPropostaItens,
-  type ItemCalculo,
-  type ModoArredondamento,
-} from '../_shared/calculo-proposta.ts';
+  calcularSobreInicial,
+  compararComEdital,
+  descontoParaValor,
+  lerOrcamentoInicial,
+} from '../_shared/proposta-sobre-inicial.ts';
 
 interface RequestBody {
   licitacao_id?: string;
   credential_id?: string;
   desconto_percentual?: number;
+  /** Só calcula a prévia sobre a proposta inicial; não grava nada. */
+  previa?: boolean;
+  /** Valor que a proposta deve atingir (ex.: lance final). */
+  valor_alvo?: number;
   aceitar_mo_estimada?: boolean;
   /** Edital exige desconto linear: desconto sobre o preço inteiro, MO inclusive,
    * e Ajuste RDC (tipo 4) no Orçafascio. Sem isso: "Somente Preços" (tipo 3). */
   desconto_linear?: boolean;
   valor_override?: number;
   motivo_override?: string;
-  modo_arredondamento?: ModoArredondamento;
   trace_id?: string;
   /** Campos da tela antiga (antes de dez/2026). Ignorados, mas indicam o cliente legado. */
   valor_proposta?: number;
@@ -101,7 +108,6 @@ Deno.serve(async (req: Request) => {
   if (!Number.isFinite(desconto) || desconto <= 0 || desconto >= 100) {
     return errorResponse(400, 'desconto_percentual deve ficar entre 0 e 100.');
   }
-  const modo: ModoArredondamento = body.modo_arredondamento === 'arredondar' ? 'arredondar' : 'truncar';
   const descontoLinear = body.desconto_linear === true;
 
   let lockAdquirido = false;
@@ -153,79 +159,70 @@ Deno.serve(async (req: Request) => {
       return errorResponse(422, 'Orçamento base do Orçafascio não está vinculado. Cadastre o orçamento base primeiro.');
     }
 
-    // ---- 2) Cálculo no servidor --------------------------------------------
-    let bdi = lic.bdi_referencia_edital != null ? Number(lic.bdi_referencia_edital) : null;
-    if (bdi == null) {
-      const { data: extr } = await admin
-        .from('extracoes_ocr')
-        .select('json_corrigido, json_extraido')
-        .eq('licitacao_id', licitacaoId)
-        .in('status', ['sucesso', 'revisada_humano'])
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      const cab = ((extr?.json_corrigido ?? extr?.json_extraido) as
-        { cabecalho?: { bdi_percentual?: number | string } } | null)?.cabecalho;
-      if (cab?.bdi_percentual != null && cab.bdi_percentual !== '') bdi = Number(cab.bdi_percentual);
-    }
-    if (bdi == null || !Number.isFinite(bdi)) {
-      return errorResponse(422, 'BDI do edital não informado. Preencha o BDI na revisão da extração.');
-    }
-
-    const { data: comps, error: compErr } = await admin
-      .from('composicoes_extraidas')
-      .select('id, item_codigo, descricao, fonte, codigo, unidade, quantidade, preco_unitario_sem_bdi, preco_unitario_com_bdi, ordem')
-      .eq('licitacao_id', licitacaoId)
-      .eq('tipo_linha', 'servico')
-      .order('ordem', { ascending: true });
-    if (compErr) throw compErr;
-    if (!comps || comps.length === 0) return errorResponse(422, 'Nenhum item de serviço extraído.');
-
-    const propriaIds = comps.filter((c) => String(c.fonte ?? '').toUpperCase() === 'PROPRIA').map((c) => c.id);
-    const subsPorComp = new Map<string, ItemCalculo['subitens']>();
-    if (propriaIds.length > 0) {
-      const { data: subs, error: subErr } = await admin
-        .from('composicao_propria_itens')
-        .select('composicao_extraida_id, classe, unidade, descricao, coeficiente, preco_unitario')
-        .in('composicao_extraida_id', propriaIds);
-      if (subErr) throw subErr;
-      for (const s of subs ?? []) {
-        const k = s.composicao_extraida_id as string;
-        if (!subsPorComp.has(k)) subsPorComp.set(k, []);
-        subsPorComp.get(k)!.push(s);
-      }
-    }
-
-    const calculo = calcularPropostaItens(
-      comps.map((c) => ({
-        id: c.id,
-        item_codigo: c.item_codigo,
-        descricao: c.descricao,
-        fonte: c.fonte,
-        codigo: c.codigo,
-        unidade: c.unidade,
-        quantidade: c.quantidade,
-        pu_sem_bdi: c.preco_unitario_sem_bdi,
-        pu_com_bdi: c.preco_unitario_com_bdi,
-        subitens: subsPorComp.get(c.id) ?? [],
-      })),
-      { bdiPercentual: bdi, descontoPercentual: desconto, modo, descontoLinear },
+    // ---- 2) Proposta inicial = orçamento base no Orçafascio ---------------
+    // A readequada parte do que está cadastrado no Orçafascio (não da planilha
+    // do edital): o desconto incide sobre esses preços e a MO é a que o próprio
+    // Orçafascio separa em cada item, a mesma que "Somente Preços" preserva.
+    const session = await authenticateOrcafascioWeb(admin, credentialId, {
+      callerUserId: usuario.id, traceId, licitacaoId,
+    });
+    const ctx = await createContext(
+      admin, session, credentialId, usuario.id, licitacaoId, traceId,
+      () => authenticateOrcafascioWeb(admin, credentialId, {
+        callerUserId: usuario.id, forceRefresh: true, traceId, licitacaoId,
+      }),
     );
-
-    // Tela antiga (ainda publicada até o merge do frontend novo) não tem a
-    // caixa de aceite: a chamada dela conta como aceite implícito, registrado
-    // em orcamento_propostas.detalhe. O valor continua calculado aqui.
-    const clienteLegado = body.aceitar_mo_estimada === undefined &&
-      ('valor_proposta' in body || 'skip_ajustar_valor' in body);
-    const aceiteMo = body.aceitar_mo_estimada === true || clienteLegado;
-    if (calculo.requer_aceite_mo_estimada && !aceiteMo) {
-      return errorResponse(422,
-        `${calculo.itens_mo_estimada} item(ns) usam % de mão de obra estimado (não há decomposição). ` +
-        'Confirme que aceita a estimativa para gerar a proposta.',
-        { codigo: 'mo_estimada_requer_aceite', itens_mo_estimada: calculo.itens_mo_estimada, alertas: calculo.alertas });
+    const inicial = lerOrcamentoInicial(
+      await lerListaDeItensJson(ctx, sourceBudgetId) as Parameters<typeof lerOrcamentoInicial>[0],
+    );
+    if (inicial.itens.length === 0 || !(inicial.total_com_bdi > 0)) {
+      return errorResponse(422, 'O orçamento base (proposta inicial) está vazio no Orçafascio. Cadastre o orçamento de novo.');
     }
 
-    let valorAlvo = calculo.total_proposta;
+    // Proposta inicial × valor do órgão (planilha do edital). Não bloqueia:
+    // mostra o que está acima para a engenharia ajustar no Orçafascio.
+    const { data: itensEdital, error: edErr } = await admin
+      .from('composicoes_extraidas')
+      .select('item_codigo, descricao, quantidade, preco_unitario_com_bdi, preco_total')
+      .eq('licitacao_id', licitacaoId)
+      .eq('tipo_linha', 'servico');
+    if (edErr) throw edErr;
+    const comparacao = compararComEdital(inicial, itensEdital ?? []);
+
+    // Valor que se quer atingir (ex.: lance final): vira o percentual exato.
+    const valorDesejado = body.valor_alvo != null ? Math.round(Number(body.valor_alvo) * 100) / 100 : null;
+    let pct = desconto;
+    if (valorDesejado != null) {
+      const p = Number.isFinite(valorDesejado) ? descontoParaValor(inicial, valorDesejado, descontoLinear) : null;
+      if (p == null) {
+        return errorResponse(422,
+          `Não dá para chegar a R$ ${valorDesejado.toFixed(2)} partindo da proposta inicial de R$ ${inicial.total_com_bdi.toFixed(2)}` +
+          (descontoLinear ? '.' : ' sem mexer na mão de obra.'));
+      }
+      pct = p;
+    }
+    const calculo = calcularSobreInicial(inicial, pct, { linear: descontoLinear });
+
+    if (body.previa === true) {
+      return jsonResponse({
+        ok: true,
+        previa: true,
+        source_budget_id: sourceBudgetId,
+        total_inicial: calculo.total_inicial,
+        total_proposta: valorDesejado ?? calculo.total_proposta,
+        total_previa_itens: calculo.total_proposta,
+        economia: Math.round((calculo.total_inicial - (valorDesejado ?? calculo.total_proposta)) * 100) / 100,
+        desconto_percentual: pct,
+        desconto_efetivo_global_pct: calculo.desconto_efetivo_global_pct,
+        mo_com_bdi: calculo.mo_com_bdi,
+        descontavel_com_bdi: calculo.descontavel_com_bdi,
+        itens: calculo.itens,
+        comparacao_edital: comparacao,
+        trace_id: traceId,
+      });
+    }
+
+    let valorAlvo = valorDesejado ?? calculo.total_proposta;
     let metodo: 'calculado' | 'override' = 'calculado';
     const motivoOverride = body.motivo_override?.trim() ?? '';
     if (body.valor_override != null) {
@@ -240,10 +237,15 @@ Deno.serve(async (req: Request) => {
       valorAlvo = Math.round(v * 100) / 100;
       metodo = 'override';
     }
-    if (valorAlvo > calculo.total_edital) {
+    if (valorAlvo > calculo.total_inicial) {
       return errorResponse(422,
-        `Valor da proposta (R$ ${valorAlvo.toFixed(2)}) acima do total do edital (R$ ${calculo.total_edital.toFixed(2)}).`);
+        `Valor da proposta (R$ ${valorAlvo.toFixed(2)}) acima da proposta inicial (R$ ${calculo.total_inicial.toFixed(2)}).`);
     }
+    // Percentual com até 2 casas e sem valor fixo: "Descontar X%" do próprio
+    // Orçafascio (uma passada, o que o orçamentista faria na mão). Valor fixo
+    // (lance, override) ou % com mais casas: valor absoluto, em passadas.
+    const usarPct = metodo === 'calculado' && valorDesejado == null &&
+      Math.abs(pct * 100 - Math.round(pct * 100)) < 1e-6;
 
     // ---- 3) Trava contra dois cliques / duas abas --------------------------
     const { data: lock, error: lockErr } = await admin.rpc('adquirir_operacao', {
@@ -260,32 +262,23 @@ Deno.serve(async (req: Request) => {
       revisao_numero: lic.revisao_numero ?? 1,
       budget_id_origem: sourceBudgetId,
       desconto_percentual: desconto,
-      total_edital: calculo.total_edital,
+      total_edital: calculo.total_inicial,
       valor_calculado: calculo.total_proposta,
       metodo,
       motivo_override: metodo === 'override' ? motivoOverride : null,
-      aceitou_mo_estimada: calculo.requer_aceite_mo_estimada,
+      aceitou_mo_estimada: false,
       criado_por: usuario.id,
       detalhe: {
-        modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
-        desconto_linear: descontoLinear,
-        ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga', valor_enviado_pela_tela: body.valor_proposta ?? null } : {}),
+        base_calculo: 'proposta_inicial_orcafascio', itens: calculo.itens.length, trace_id: traceId,
+        desconto_linear: descontoLinear, desconto_aplicado_pct: pct, valor_desejado: valorDesejado,
+        total_inicial: calculo.total_inicial, mo_com_bdi: calculo.mo_com_bdi,
+        total_edital_orgao: comparacao.total_edital, inicial_acima_do_orgao: comparacao.acima_do_orgao,
       },
     }).select('id').single();
     if (propErr) throw propErr;
     propostaId = prop.id as string;
 
     // ---- 4) Orçafascio: copia, confere, ajusta, confere --------------------
-    const session = await authenticateOrcafascioWeb(admin, credentialId, {
-      callerUserId: usuario.id, traceId, licitacaoId,
-    });
-    const ctx = await createContext(
-      admin, session, credentialId, usuario.id, licitacaoId, traceId,
-      () => authenticateOrcafascioWeb(admin, credentialId, {
-        callerUserId: usuario.id, forceRefresh: true, traceId, licitacaoId,
-      }),
-    );
-
     const { budget_id: novoBudgetId } = await copyBudget(ctx, sourceBudgetId,
       `PROPOSTA READEQUADA ${desconto}% — ${String(lic.titulo ?? '').slice(0, 120)} — rev. ${lic.revisao_numero ?? 1}`);
     budgetCriado = novoBudgetId;
@@ -306,7 +299,11 @@ Deno.serve(async (req: Request) => {
 
     let ajuste;
     try {
-      ajuste = await ajustarValorEstrito(ctx, novoBudgetId, valorAlvo, { tipo: descontoLinear ? 4 : 3 });
+      ajuste = usarPct
+        ? await ajustarValorEstrito(ctx, novoBudgetId, 0, { pct, tipo: descontoLinear ? 4 : 3 })
+        : await ajustarValorEstrito(ctx, novoBudgetId, valorAlvo, {
+          tipo: descontoLinear ? 4 : 3, descontavel: calculo.descontavel_com_bdi,
+        });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return await falhar(502, msg, { etapa: 'ajustar_valor' });
@@ -332,12 +329,12 @@ Deno.serve(async (req: Request) => {
       status: 'verificada',
       valor_aplicado: valorReal,
       detalhe: {
-        modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
+        base_calculo: 'proposta_inicial_orcafascio', itens: calculo.itens.length, trace_id: traceId,
+        desconto_aplicado_pct: pct, modo_ajuste: usarPct ? 'percentual' : 'valor', previa: calculo.total_proposta,
         url_final: final.url_final, ajuste_location: ajuste.location, desconto_linear: descontoLinear,
         tipo_ajuste_orcafascio: descontoLinear ? 'Ajuste RDC' : 'Somente Preços',
         valor_alvo: valorAlvo, total_orcafascio_antes: ajuste.total_antes, total_orcafascio_depois: ajuste.total_depois,
         passadas_ajuste: ajuste.passos.filter((p) => p.passo === 2).length,
-        ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga' } : {}),
       },
       atualizado_em: new Date().toISOString(),
     }).eq('id', propostaId);
@@ -355,15 +352,27 @@ Deno.serve(async (req: Request) => {
       budget_id: novoBudgetId,
       budget_url: final.url_final,
       source_budget_id: sourceBudgetId,
-      total_edital: calculo.total_edital,
+      total_inicial: calculo.total_inicial,
       valor_calculado: calculo.total_proposta,
       valor_aplicado: valorReal,
       valor_alvo: valorAlvo,
       metodo,
       desconto_percentual: desconto,
-      desconto_efetivo_global_pct: calculo.desconto_efetivo_global_pct,
+      desconto_aplicado_pct: pct,
+      desconto_efetivo_global_pct: calculo.total_inicial > 0
+        ? Math.round(((calculo.total_inicial - valorReal) / calculo.total_inicial) * 10000) / 100 : 0,
       desconto_linear: descontoLinear,
-      warnings: calculo.alertas,
+      warnings: [
+        ...(comparacao.acima_do_orgao
+          ? [`A proposta inicial está R$ ${comparacao.diferenca.toFixed(2)} acima do valor do órgão (R$ ${comparacao.total_edital.toFixed(2)}). Confira os itens marcados.`]
+          : []),
+        ...(valorReal > comparacao.total_edital + 0.005
+          ? [`A proposta (R$ ${valorReal.toFixed(2)}) ficou acima do valor do órgão (R$ ${comparacao.total_edital.toFixed(2)}).`]
+          : []),
+        ...(Math.abs(valorReal - calculo.total_proposta) > 0.01 && metodo === 'calculado' && valorDesejado == null
+          ? [`Prévia do OrçaPav: ${calculo.total_proposta.toFixed(2)}; o Orçafascio fechou em ${valorReal.toFixed(2)} (arredondamento insumo a insumo). Vale o do Orçafascio.`]
+          : []),
+      ],
       trace_id: traceId,
       proximo_passo: 'Abra o link e confira o total. Depois peça a aprovação a outro usuário (admin ou aprovador).',
     });

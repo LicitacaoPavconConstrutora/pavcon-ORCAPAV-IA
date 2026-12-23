@@ -20,7 +20,7 @@
 // =============================================================================
 
 export type ModoArredondamento = 'truncar' | 'arredondar';
-export type MetodoMo = 'exato_propria' | 'estimado_banco' | 'sem_mo';
+export type MetodoMo = 'exato_propria' | 'estimado_banco' | 'sem_mo' | 'orcafascio' | 'linear';
 
 export interface SubitemCalculo {
   classe?: string | null;
