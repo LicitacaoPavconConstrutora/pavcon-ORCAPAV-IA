@@ -185,7 +185,15 @@ export function calcularPropostaItens(
 
   for (const it of itens) {
     const qtd = paraDecimal(it.quantidade);
-    const puSem = paraDecimal(it.pu_sem_bdi);
+    // Sem PU sem BDI na planilha (muitos editais só publicam o PU com BDI —
+    // TESTE BATALHA: 30 de 53 serviços), ele sai do PU com BDI: com ÷ (1+BDI).
+    // Antes virava ZERO e o item inteiro sumia da proposta (R$ 86 mil numa
+    // obra de R$ 478 mil).
+    const semInformado = it.pu_sem_bdi != null && it.pu_sem_bdi !== '';
+    const comInformado = it.pu_com_bdi != null && it.pu_com_bdi !== '';
+    const puSem = semInformado || !comInformado
+      ? paraDecimal(it.pu_sem_bdi)
+      : (paraDecimal(it.pu_com_bdi) * ESCALA * CEM) / fatorBdi;
     const fonte = it.fonte ? String(it.fonte).toUpperCase().trim() : null;
     if (qtd < ZERO || puSem < ZERO) {
       throw new Error(`Item ${it.item_codigo ?? '?'} com quantidade ou preço negativo.`);

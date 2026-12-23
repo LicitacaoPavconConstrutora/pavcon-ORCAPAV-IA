@@ -113,7 +113,7 @@ Deno.serve(async (req) => {
       const pct = Number(body.pct ?? 5);
       if (!/^[a-f0-9]{24}$/.test(origem) || !(pct > 0 && pct < 50)) return errorResponse(400, 'budget_id (24 hex) e pct entre 0 e 50.');
       const antes = await lerItensBudget(ctx, origem);
-      const { budget_id: copia } = await copyBudget(ctx, origem);
+      const { budget_id: copia } = await copyBudget(ctx, origem, `TESTE ORÇAPAV — CÓPIA COM ${pct}% DE DESCONTO`);
       let abre = null;
       for (const ms of [2000, 3000, 5000]) { await esperar(ms); abre = await verificarBudgetAbre(ctx, copia); if (abre.ok) break; }
       if (!abre?.ok) return jsonResponse({ ok: false, etapa: 'copia', copia, abre }, 502);

@@ -131,7 +131,7 @@ Deno.serve(async (req: Request) => {
     // ---- 1) Licitação e permissões -----------------------------------------
     const { data: lic, error: licErr } = await admin
       .from('licitacoes')
-      .select('id, status, criado_por, revisao_numero, bdi_referencia_edital, orcafascio_orcamento_base_id')
+      .select('id, titulo, status, criado_por, revisao_numero, bdi_referencia_edital, orcafascio_orcamento_base_id')
       .eq('id', licitacaoId)
       .maybeSingle();
     if (licErr || !lic) return errorResponse(404, 'Licitação não encontrada.');
@@ -278,7 +278,8 @@ Deno.serve(async (req: Request) => {
       }),
     );
 
-    const { budget_id: novoBudgetId } = await copyBudget(ctx, sourceBudgetId);
+    const { budget_id: novoBudgetId } = await copyBudget(ctx, sourceBudgetId,
+      `PROPOSTA READEQUADA ${desconto}% — ${String(lic.titulo ?? '').slice(0, 120)} — rev. ${lic.revisao_numero ?? 1}`);
     budgetCriado = novoBudgetId;
     await admin.from('orcamento_propostas').update({
       status: 'criada', budget_id: novoBudgetId, atualizado_em: new Date().toISOString(),

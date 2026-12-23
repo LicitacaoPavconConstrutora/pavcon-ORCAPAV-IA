@@ -105,3 +105,14 @@ test('cópia do frontend é idêntica à fonte única', () => {
   const b = readFileSync(new URL('../frontend/src/lib/calculo-proposta.ts', import.meta.url), 'utf8');
   assert.equal(b, a);
 });
+
+test('item só com PU com BDI: PU sem BDI sai de com ÷ (1+BDI), não vira zero (TESTE BATALHA)', async () => {
+  const { calcularPropostaItens } = await import('../supabase/functions/_shared/calculo-proposta.ts');
+  const r = calcularPropostaItens([
+    { item_codigo: '1', fonte: 'SINAPI', quantidade: 816.99, pu_sem_bdi: null, pu_com_bdi: 0.81 },
+    { item_codigo: '2', fonte: 'SINAPI', quantidade: 52.23, pu_sem_bdi: null, pu_com_bdi: 1196.01 },
+  ], { bdiPercentual: 25.03, descontoPercentual: 5 });
+  assert.equal(r.total_edital, 661.76 + 62467.60);
+  // desconto de 5% só sobre o que não é mão de obra (SINAPI estimado em 27%): ~3,65% no total
+  assert.ok(r.total_proposta > r.total_edital * 0.95 && r.total_proposta < r.total_edital * 0.98, String(r.total_proposta));
+});

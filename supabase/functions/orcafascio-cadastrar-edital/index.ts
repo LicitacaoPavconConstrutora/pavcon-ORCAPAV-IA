@@ -174,20 +174,31 @@ async function upsertPricedResource(
  * EXISTE naquele catálogo ("Resource not found" / "Composition not found") —
  * aí a classe veio trocada da extração e trocar é justamente o conserto.
  */
+/**
+ * Código de INSUMO do SINAPI como o Orçafascio guarda: 8 dígitos com zeros à
+ * esquerda ("4813" → "00004813"). Visto na busca da tela em 23/12/2026
+ * (autocompletar banco=SINAPI classe=insumo: "codigo":"00004813",
+ * "00025399"). Com "4813" a API responde "Resource not found" e o insumo some
+ * da composição — no TESTE BATALHA o conjunto de vôlei (R$ 3.245,90) entrou
+ * com R$ 29,59, só a mão de obra. Composições do SINAPI ficam como vêm.
+ */
+export function codigoInsumo(bank: string, code: string): string {
+  const c = String(code ?? '').trim();
+  return bank.toUpperCase() === 'SINAPI' && /^\d{1,7}$/.test(c) ? c.padStart(8, '0') : c;
+}
+
 function payloadDoItem(it: CompositionItem): Record<string, unknown> {
-  const base = { bank: it.bank, code: it.code, qty: it.qty };
   return it.type === 'composition'
-    ? { ...base, type: 'composition' }
-    : { ...base, is_resource: true };
+    ? { bank: it.bank, code: it.code, qty: it.qty, type: 'composition' }
+    : { bank: it.bank, code: codigoInsumo(it.bank, it.code), qty: it.qty, is_resource: true };
 }
 
 /** O payload do catálogo oposto, usado SÓ quando o Orçafascio responde
  * "not found" — ou seja, quando a classe da extração estava trocada. */
 function payloadCatalogoOposto(it: CompositionItem): Record<string, unknown> {
-  const base = { bank: it.bank, code: it.code, qty: it.qty };
   return it.type === 'composition'
-    ? { ...base, is_resource: true }
-    : { ...base, type: 'composition' };
+    ? { bank: it.bank, code: codigoInsumo(it.bank, it.code), qty: it.qty, is_resource: true }
+    : { bank: it.bank, code: it.code, qty: it.qty, type: 'composition' };
 }
 
 /** O Orçafascio sinaliza "esse item já está na composição" de várias formas:

@@ -589,27 +589,41 @@ export async function addItemsBatch(
 // Helpers
 // =============================================================================
 
-/** Duplica um orçamento existente. Retorna o budget_id do novo orçamento.
- * Endpoint do Orçafascio: POST /orc/orcamentos/copiar?id={source}.
- * O servidor responde com 302 → /orc/orcamentos/{novo_id}, de onde extraímos
- * o ID do orçamento copiado. */
+/**
+ * Duplica um orçamento como a tela faz (modal "Copiar Orçamento", 23/12/2026):
+ * POST /orc/orcamentos/copiar?id={origem} com o formulário da página —
+ * utf8, authenticity_token e **descricao** ("Descrição para a cópia").
+ *
+ * Antes o OrçaPav mandava o formulário VAZIO, como XHR: o Orçafascio criava a
+ * cópia sem descrição e ela respondia 500 para sempre (TESTE BATALHA, cópias
+ * 6b2bd835… e 6b2bd896… — o original abre, as cópias não). Agora lê o
+ * formulário da página do orçamento e envia como o navegador.
+ */
 export async function copyBudget(
   ctx: OpContext,
   sourceBudgetId: string,
+  descricao?: string,
 ): Promise<{ budget_id: string }> {
-  const result = await postForm<{ __redirect?: string | null }>(
-    ctx,
-    `/orc/orcamentos/copiar?id=${sourceBudgetId}`,
-    {},
-    'copyBudget',
-  );
-  const loc = result.__redirect ?? '';
+  const pagina = await getCru(ctx, `/orc/orcamentos/${sourceBudgetId}`);
+  if (pagina.status !== 200) {
+    throw new OrcafascioV2023Error(pagina.status, `copyBudget: o orçamento de origem não abriu (${pagina.status}).`,
+      { location: pagina.location }, `/orc/orcamentos/${sourceBudgetId}`);
+  }
+  const form = lerFormulario(pagina.texto, `copiar?id=${sourceBudgetId}`);
+  if (!form) {
+    throw new OrcafascioV2023Error(200, 'copyBudget: o formulário "Copiar Orçamento" não veio na página.',
+      { trecho: pagina.texto.slice(0, 200) }, `/orc/orcamentos/${sourceBudgetId}`);
+  }
+  const padrao = form.campos.find(([k]) => k === 'descricao')?.[1] ?? '';
+  definirCampo(form, 'descricao', (descricao ?? padrao) || `Cópia de ${sourceBudgetId}`);
+  const r = await postCampos(ctx, form.action, form.campos, 'copyBudget', { origem: sourceBudgetId });
+  const loc = r.location ?? '';
   const m = loc.match(/\/orc\/orcamentos\/([a-f0-9]{24})/);
-  if (!m || m[1] === sourceBudgetId) {
+  if (!(r.status === 302 || r.status === 303) || !m || m[1] === sourceBudgetId) {
     throw new OrcafascioV2023Error(
-      0,
-      `copyBudget: não consegui extrair novo budget_id do redirect (loc=${loc})`,
-      { redirect: loc, source: sourceBudgetId },
+      r.status,
+      `copyBudget: o Orçafascio não devolveu o orçamento novo (status ${r.status}, loc=${loc || 'nenhum'})`,
+      { redirect: loc, source: sourceBudgetId, trecho: r.texto.slice(0, 200) },
     );
   }
   return { budget_id: m[1] };

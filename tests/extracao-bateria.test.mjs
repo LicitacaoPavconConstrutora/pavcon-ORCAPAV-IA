@@ -26,7 +26,8 @@ test('TESTE BATALHA (linhas reais, formato do Gemini): fecha em R$ 478.100,00', 
   const blocos = {};
   for (const [b, cod, tipo, codigo, fonte, q, pu, tot] of linhas) {
     (blocos[b] ??= []).push({ item_codigo: cod, tipo, codigo, fonte, descricao: `${cod} ${codigo ?? ''}`, quantidade: q,
-      ...(b === '1-6' ? { preco_unitario_com_bdi: pu } : { preco_unitario_sem_bdi: pu }), preco_total: tot });
+      // bloco 7-12 (arquibancada): o Gemini pôs o PU na coluna "sem BDI" (117,02 = tot ÷ qtd)
+      ...(b === '1-6' ? { preco_unitario_com_bdi: pu } : { preco_unitario_sem_bdi: pu ?? (q ? Math.round((tot / q) * 100) / 100 : null) }), preco_total: tot });
   }
   const r = consolidarBlocos(Object.entries(blocos).map(([b, itens]) => {
     const [i, f] = b.split('-').map(Number);
@@ -40,4 +41,9 @@ test('TESTE BATALHA (linhas reais, formato do Gemini): fecha em R$ 478.100,00', 
   assert.equal(cod['3.9.4'].tipo_linha, 'grupo');      // arquibancada × 2
   assert.equal(cod['3.9.4.1.1'].quantidade, 17.96);   // 8,98 × 2
   assert.ok(r.itens.every((i) => /^\d+(\.\d+)*$/.test(i.item_codigo)));
+  // arquibancada: preços na base com BDI, como a linha do resumo
+  const arq = r.itens.filter((i) => i.item_codigo.startsWith('3.9.4.') && i.tipo_linha === 'servico');
+  assert.equal(arq.length, 23);
+  assert.ok(arq.every((i) => i.preco_unitario_com_bdi != null && i.preco_unitario_sem_bdi == null));
+  assert.equal(cod['3.9.4.1.1'].preco_unitario_com_bdi, 117.02);
 });

@@ -235,7 +235,9 @@ interface Montagem {
  */
 function montar(trechos: Trecho[]): Montagem {
   const avisos: string[] = [];
-  const expansao = new Map<ItemFinal, { trecho: Trecho; mult: number }>();
+  // comBdi: a linha do resumo casou pelo PU com BDI (ou pelo total, que é com
+  // BDI); então a planilha detalhada está na mesma base.
+  const expansao = new Map<ItemFinal, { trecho: Trecho; mult: number; comBdi: boolean }>();
   const expandidos = new Set<Trecho>();
   const donoDe = new Map<Trecho, Trecho>(); // trecho expandido → trecho da linha que o abre
   const ancestral = (t: Trecho, alvo: Trecho): boolean => {
@@ -245,7 +247,7 @@ function montar(trechos: Trecho[]): Montagem {
   // Pares (linha do resumo → planilha cuja soma é o preço unitário da linha),
   // do encaixe mais exato para o menos: duas planilhas com somas quase iguais
   // (R$ 12.205.117,69 e R$ 12.205.341,47) não trocam de lugar.
-  const pares: { it: ItemFinal; oi: number; ti: number; q: number; dif: number }[] = [];
+  const pares: { it: ItemFinal; oi: number; ti: number; q: number; dif: number; comBdi: boolean }[] = [];
   trechos.forEach((alvo, ti) => {
     if (alvo.soma <= 0) return;
     const tolerancia = Math.max(100, Math.round(alvo.soma * 0.0001));
@@ -257,23 +259,31 @@ function montar(trechos: Trecho[]): Montagem {
         const unit = it.preco_unitario_com_bdi ?? it.preco_unitario_sem_bdi ?? (it.preco_total != null ? it.preco_total / q : null);
         if (unit == null) continue;
         const dif = Math.abs(cents(unit) - alvo.soma);
-        if (dif <= tolerancia) pares.push({ it, oi, ti, q, dif });
+        if (dif <= tolerancia) pares.push({ it, oi, ti, q, dif, comBdi: it.preco_unitario_com_bdi != null || it.preco_unitario_sem_bdi == null });
       }
     });
   });
   pares.sort((x, y) => x.dif - y.dif || trechos[y.ti].soma - trechos[x.ti].soma);
   for (const p of pares) {
     if (expansao.has(p.it) || expandidos.has(trechos[p.ti]) || ancestral(trechos[p.oi], trechos[p.ti])) continue;
-    expansao.set(p.it, { trecho: trechos[p.ti], mult: p.q });
+    expansao.set(p.it, { trecho: trechos[p.ti], mult: p.q, comBdi: p.comBdi });
     expandidos.add(trechos[p.ti]);
     donoDe.set(trechos[p.ti], trechos[p.oi]);
   }
 
   const out: ItemFinal[] = [];
   let total = 0;
-  const emitir = (t: Trecho, prefixo: string | null, mult: number) => {
+  const emitir = (t: Trecho, prefixo: string | null, mult: number, comBdi = false) => {
     for (const orig of t.itens) {
       const it: ItemFinal = { ...orig, metadata: { ...orig.metadata } };
+      // Sub-orçamento ligado a uma linha com BDI: preço rotulado "sem BDI" é o
+      // mesmo número na base com BDI (TESTE BATALHA: arquibancada a 117,02 =
+      // escavação da quadra com BDI; somando, 35.850,92 = PU com BDI do resumo).
+      if (comBdi && it.tipo_linha === 'servico' && it.preco_unitario_com_bdi == null && it.preco_unitario_sem_bdi != null) {
+        it.preco_unitario_com_bdi = it.preco_unitario_sem_bdi;
+        it.preco_unitario_sem_bdi = null;
+        it.metadata.preco_reclassificado = 'com BDI — a soma da planilha detalhada é o PU com BDI da linha do resumo';
+      }
       const original = orig.metadata.item_codigo_original as string | undefined ?? orig.item_codigo;
       const base = semPontoZero(orig.item_codigo);
       const codigo = prefixo ? `${prefixo}.${base}` : base;
@@ -298,7 +308,7 @@ function montar(trechos: Trecho[]): Montagem {
           `Item ${codigo} "${(it.descricao ?? '').slice(0, 60)}" detalhado pelo sub-orçamento das páginas ` +
             `${exp.trecho.paginas}` + (exp.mult !== 1 ? `, com as quantidades multiplicadas por ${exp.mult}` : '') + '.',
         );
-        emitir(exp.trecho, codigo, mult * exp.mult);
+        emitir(exp.trecho, codigo, mult * exp.mult, exp.comBdi || comBdi);
       } else if (it.tipo_linha === 'servico') {
         total += cents(totalLinha(it));
       }
