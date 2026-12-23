@@ -493,8 +493,15 @@ function detectarItensZerados(ctx: ContextoAnalise): Diagnostico[] {
     titulo: `${z.length} item(ns) estão com preço zero no Orçafascio`,
     mensagem: z.slice(0, 10).map((i) => `${i.item_codigo} ${i.codigo} ${i.descricao.slice(0, 60)}`).join('; ') +
       (z.length > 10 ? ` e mais ${z.length - 10}.` : '.'),
-    sugestao: 'Esses itens precisam de preço no Orçafascio. Depois que tiverem, eu confiro de novo.',
-    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
+    ...(z.some((i) => /^(ITEM_|FALLBACK_)/.test(i.codigo))
+      ? {
+        sugestao: 'Alguns são itens que eu mesmo incluí: vou gravar o preço do edital neles.',
+        acao_acionavel: { tipo: 'completar_orcamento', params: {}, label: '🔧 Corrigir o preço' },
+      }
+      : {
+        sugestao: 'A tabela de preços usada não tem preço para esses códigos. Eles precisam ser trocados no Orçafascio; depois eu confiro de novo.',
+        acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
+      }),
     contexto: { itens: z.slice(0, 30) },
   }];
 }

@@ -180,7 +180,8 @@ export function FloatingClaudio({ licitacaoId }: Props) {
         // O que o agente resolve sozinho no Orçafascio (uma vez por sessão do
         // navegador para esta licitação): itens que faltam e inicial acima do órgão.
         const chaveAgente = `orcapav_agente_resolve_${licitacaoId}`;
-        const resolviveis = diags.some((d) => d.tipo === 'inicial_acima_do_orgao' || d.tipo === 'itens_faltando_orcafascio');
+        const resolviveis = diags.some((d) => d.tipo === 'inicial_acima_do_orgao' || d.tipo === 'itens_faltando_orcafascio' ||
+          (d.tipo === 'itens_zerados_orcafascio' && d.acao_acionavel?.tipo === 'completar_orcamento'));
         if (resolviveis && typeof window !== 'undefined' && !sessionStorage.getItem(chaveAgente)) {
           sessionStorage.setItem(chaveAgente, '1');
           setTimeout(() => window.dispatchEvent(new CustomEvent('orcapav:agente-resolver')), 500);
@@ -243,7 +244,8 @@ export function FloatingClaudio({ licitacaoId }: Props) {
   async function resolverNoOrcafascio(diags: Diagnostico[]): Promise<string[]> {
     const feito: string[] = [];
     let atuais = diags;
-    if (atuais.some((d) => d.tipo === 'itens_faltando_orcafascio')) {
+    if (atuais.some((d) => d.tipo === 'itens_faltando_orcafascio' ||
+      (d.tipo === 'itens_zerados_orcafascio' && d.acao_acionavel?.tipo === 'completar_orcamento'))) {
       setSucesso('Incluindo no Orçafascio os itens do edital que faltam…');
       const r = await completarOrcamentoOrcafascio(licitacaoId);
       feito.push(r.error ? `Não consegui incluir os itens que faltam: ${r.error}` : (r.mensagem ?? 'Itens incluídos.'));
