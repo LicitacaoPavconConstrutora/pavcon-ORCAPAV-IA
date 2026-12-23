@@ -139,10 +139,10 @@ test('caso Batalha: resumo + sub-orçamentos detalhados viram uma árvore só, c
       itens: [
         // resumo
         sv('1.0', 'PLACA DA OBRA', 1, 100, { codigo: 'COMPOSIÇÃO 01', fonte: 'PROPRIA' }),
-        sv('2.0', 'CONSTRUÇÃO DE QUADRA', 1, 1200),
+        sv('2.0', 'CONSTRUÇÃO DE QUADRA', 1, 1200, { codigo: 'Planilha em Anexo', fonte: 'Planilha em Anexo' }),
         // detalhamento da quadra (1.0 …), com a arquibancada (2 UN) dentro
         grp('1.0', 400), sv('1.1', 'Limpeza', 100, 4, { codigo: '98525' }),
-        grp('2.0', 800), sv('2.1', 'Alambrado', 1, 600, { codigo: '102362' }), sv('2.2', 'Construção de arquibancada', 2, 100),
+        grp('2.0', 800), sv('2.1', 'Alambrado', 1, 600, { codigo: '102362' }), sv('2.2', 'Construção de arquibancada', 2, 100, { codigo: 'Planilha em Anexo', fonte: 'Planilha em Anexo' }),
       ] },
     { arquivo_ordem: 1, pagina_inicio: 7, pagina_fim: 12,
       // detalhamento de UMA arquibancada
@@ -157,4 +157,6 @@ test('caso Batalha: resumo + sub-orçamentos detalhados viram uma árvore só, c
   assert.equal(r.validacao.total_servicos, 1300);
   assert.equal(r.validacao.incompleta, false);
   assert.equal(porCodigo['2.1.1'].fonte, 'SINAPI');
+  assert.equal(porCodigo['2'].codigo, null);
+  assert.equal(porCodigo['2'].metadata.codigo_original, 'Planilha em Anexo');
 });

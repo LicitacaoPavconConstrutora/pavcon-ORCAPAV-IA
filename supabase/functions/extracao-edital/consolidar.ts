@@ -158,7 +158,6 @@ interface Trecho {
 export function separarCopiasDaPlanilha(itens: ItemFinal[], avisos: string[]): ItemFinal[] {
   const trechos: Trecho[] = [];
   let atual: ItemFinal[] = [];
-  let codigos = new Set<string>();
   const fechar = () => {
     if (atual.length === 0) return;
     const servicos = atual.filter((i) => i.tipo_linha === 'servico');
@@ -189,10 +188,8 @@ export function separarCopiasDaPlanilha(itens: ItemFinal[], avisos: string[]): I
     if (k && anterior && menorOuIgual(k, anterior)) {
       fechar();
       atual = [];
-      codigos = new Set();
     }
     atual.push(it);
-    codigos.add(it.item_codigo);
     if (k) anterior = k;
   }
   fechar();
@@ -240,6 +237,17 @@ export function separarCopiasDaPlanilha(itens: ItemFinal[], avisos: string[]): I
  * grupo, e o trecho entra embaixo dela com a numeração encaixada (1.0 → 3.1,
  * 1.1 → 3.1.1) e as quantidades multiplicadas pela quantidade da linha.
  */
+/**
+ * Linha que remete a outra planilha em vez de ter composição: sem código, ou com
+ * "Planilha em Anexo", "Planilha anexa", "Ver anexo"… no lugar do código (o
+ * Batalha escreve assim). "COMPOSIÇÃO 01", "C1151_ADAP" e códigos de base têm
+ * número e não entram.
+ */
+export function semComposicao(it: { codigo: string | null }): boolean {
+  const c = (it.codigo ?? '').trim();
+  return !c || !/\d/.test(c) || /PLANILHA|ANEX[OA]/i.test(c);
+}
+
 function abrirSubOrcamentos(trechos: Trecho[], avisos: string[]): ItemFinal[] {
   if (trechos.length <= 1) return trechos.flatMap((t) => t.itens);
   const totalItem = (i: ItemFinal) =>
@@ -255,7 +263,7 @@ function abrirSubOrcamentos(trechos: Trecho[], avisos: string[]): ItemFinal[] {
     const tolerancia = Math.max(100, Math.round(soma * 0.005));
     achou: for (let oi = 0; oi < ti; oi++) {
       for (const it of trechos[oi].itens) {
-        if (it.tipo_linha !== 'servico' || it.codigo || expansao.has(it)) continue;
+        if (it.tipo_linha !== 'servico' || !semComposicao(it) || expansao.has(it)) continue;
         const q = it.quantidade != null && it.quantidade > 0 ? it.quantidade : 1;
         const unit = it.preco_unitario_com_bdi ?? (it.preco_total != null ? it.preco_total / q : null);
         if (unit == null) continue;
@@ -289,6 +297,9 @@ function abrirSubOrcamentos(trechos: Trecho[], avisos: string[]): ItemFinal[] {
       out.push(it);
       if (exp) {
         it.tipo_linha = 'grupo';
+        if (it.codigo) it.metadata.codigo_original = it.codigo;
+        it.codigo = null;
+        it.fonte = null;
         it.metadata.sub_orcamento = `páginas ${exp.trecho.paginas} (× ${exp.mult})`;
         avisos.push(
           `Item ${codigo} "${(it.descricao ?? '').slice(0, 60)}" detalhado pelo sub-orçamento das páginas ` +
@@ -399,6 +410,14 @@ export function consolidarBlocos(blocosEntrada: BlocoResultado[]): Consolidado {
   const selecionados = [...separarCopiasDaPlanilha(itens, avisos)];
   itens.length = 0;
   itens.push(...selecionados);
+  const remetem = itens.filter((i) => i.tipo_linha === 'servico' && i.codigo && semComposicao(i));
+  if (remetem.length > 0) {
+    avisos.push(
+      `${remetem.length} serviço(s) remetem a planilha anexa que não foi encontrada no PDF extraído ` +
+        `(${remetem.slice(0, 5).map((i) => `${i.item_codigo} "${(i.descricao ?? '').slice(0, 40)}"`).join('; ')}): ` +
+        'entram como valor fechado, sem composição — lançar à mão no Orçafascio ou anexar o PDF do detalhamento.',
+    );
+  }
 
   // ---- Fonte não escrita na linha -------------------------------------------
   // Muitas planilhas não têm coluna de fonte (a base vem no cabeçalho). Código
