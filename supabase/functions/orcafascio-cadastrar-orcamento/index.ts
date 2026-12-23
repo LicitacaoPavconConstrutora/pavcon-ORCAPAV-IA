@@ -566,6 +566,29 @@ Deno.serve(async (req: Request) => {
       warnings.push(`updateLeisSociais falhou: ${e instanceof Error ? e.message.slice(0, 150) : String(e)}`);
     }
 
+    // Composição própria cujo único conteúdo é o preço de valor fechado
+    // (FALLBACK_*): o Orçafascio não aceita insumo do MyBase dentro de
+    // composição, então a linha vai ao orçamento como o próprio insumo (base
+    // Emp), com a quantidade do edital. Antes entrava a composição vazia, R$ 0
+    // (TESTE BATALHA 3.5.1 Iluminação, R$ 27.220,50).
+    const propriaIds = comps.filter((c) => c.tipo_linha === 'servico' && c.fonte === 'PROPRIA').map((c) => c.id);
+    const insumoValorFechado = new Map<string, string>();
+    if (propriaIds.length > 0) {
+      const { data: subs } = await admin
+        .from('composicao_propria_itens')
+        .select('composicao_extraida_id, codigo')
+        .in('composicao_extraida_id', propriaIds);
+      const porComp = new Map<string, string[]>();
+      for (const s of subs ?? []) {
+        const lista = porComp.get(s.composicao_extraida_id as string) ?? [];
+        lista.push(String(s.codigo ?? ''));
+        porComp.set(s.composicao_extraida_id as string, lista);
+      }
+      for (const [id, codigos] of porComp) {
+        if (codigos.length > 0 && codigos.every((c) => c.startsWith('FALLBACK_'))) insumoValorFechado.set(id, codigos[0]);
+      }
+    }
+
     // ---- 8) Monta batch new_items[] -----------------------------------------
     const items: BudgetItem[] = [];
     let etapasCriadas = 0;
@@ -661,6 +684,21 @@ Deno.serve(async (req: Request) => {
           descartadosSemMyBase.push(
             `${c.item_codigo} ${(c.descricao ?? '').slice(0, 50)}`,
           );
+          continue;
+        }
+
+        const insumoVF = isPropria ? insumoValorFechado.get(c.id as string) : undefined;
+        if (insumoVF) {
+          items.push({
+            kind: 'resource',
+            itemization: c.item_codigo,
+            base: 'Emp',
+            base_id: uuidv4(),
+            public_banco_id: '',
+            code: insumoVF,
+            qty: Number(c.quantidade ?? 0),
+          } as BudgetItem);
+          composicoesCriadas++;
           continue;
         }
 
@@ -915,7 +953,7 @@ Deno.serve(async (req: Request) => {
     // "teste" e Simplício Mendes (21/12) ficaram vazios e foram marcados como
     // concluídos. A conferência conta as composições na árvore que a própria
     // tela do Orçafascio usa (lista_de_itens), esperando a fila processar.
-    const enviadas = items.filter((it) => it.kind === 'composition').length;
+    const enviadas = items.filter((it) => it.kind !== 'phase').length;
     const envioIsolado: string[] = [];
     let reenviouSemSuspeitos = false;
     let confirmados: ItensBudget | null = null;
@@ -927,11 +965,11 @@ Deno.serve(async (req: Request) => {
         // no MESMO orçamento (confirmado vazio, não duplica) e depois manda
         // cada suspeito sozinho, para que um item ruim só derrube a si mesmo.
         const suspeito = (it: BudgetItem) =>
-          it.kind === 'composition' && (it.base === 'Emp' || !(Number(it.qty) > 0));
+          it.kind !== 'phase' && ((it as BudgetItemComposition).base === 'Emp' || !(Number(it.qty) > 0));
         const seguros = items.filter((it) => !suspeito(it));
         const suspeitos = items.filter(suspeito);
         warnings.push(`⚠ O Orçafascio descartou o lote de ${items.length} itens sem avisar.`);
-        const segurasComp = seguros.filter((it) => it.kind === 'composition').length;
+        const segurasComp = seguros.filter((it) => it.kind !== 'phase').length;
         if (suspeitos.length > 0 && segurasComp > 0) {
           reenviouSemSuspeitos = true;
           warnings.push(

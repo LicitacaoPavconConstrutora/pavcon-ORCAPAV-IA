@@ -109,12 +109,13 @@ Deno.serve(async (req: Request) => {
   let budgetCriado: string | null = null;
   let admin = getServiceRoleClient(null, traceId);
 
+  const urlCriado = () => (budgetCriado ? `https://app.orcafascio.com/orc/orcamentos/${budgetCriado}` : null);
   const falhar = async (status: number, mensagem: string, detalhe: Record<string, unknown> = {}) => {
     if (propostaId) {
       await admin.from('orcamento_propostas').update({
         status: 'falhou',
         budget_id: budgetCriado,
-        detalhe: { motivo: mensagem, ...detalhe, trace_id: traceId },
+        detalhe: { motivo: mensagem, ...detalhe, trace_id: traceId, url_final: urlCriado() },
         atualizado_em: new Date().toISOString(),
       }).eq('id', propostaId);
     }
@@ -122,8 +123,9 @@ Deno.serve(async (req: Request) => {
       trace_id: traceId,
       proposta_id: propostaId,
       budget_id_criado: budgetCriado,
+      budget_url: urlCriado(),
       orientacao: budgetCriado
-        ? `Foi criada uma cópia no Orçafascio (id ${budgetCriado}) que NÃO foi vinculada à licitação. Apague-a no Orçafascio antes de tentar de novo.`
+        ? `Foi criada uma cópia no Orçafascio que NÃO foi vinculada à licitação (link abaixo). Confira ou apague-a antes de tentar de novo.`
         : null,
       ...detalhe,
     });
@@ -323,13 +325,18 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---- 5) Só agora vincula ------------------------------------------------
+    // O valor gravado é o total que o Orçafascio mostra depois do ajuste, para
+    // o OrçaPav e o Orçafascio exibirem o mesmo número.
+    const valorReal = ajuste.total_depois ?? valorAlvo;
     await admin.from('orcamento_propostas').update({
       status: 'verificada',
-      valor_aplicado: valorAlvo,
+      valor_aplicado: valorReal,
       detalhe: {
         modo, bdi, alertas: calculo.alertas, itens: calculo.itens.length, trace_id: traceId,
         url_final: final.url_final, ajuste_location: ajuste.location, desconto_linear: descontoLinear,
         tipo_ajuste_orcafascio: descontoLinear ? 'Ajuste RDC' : 'Somente Preços',
+        valor_alvo: valorAlvo, total_orcafascio_antes: ajuste.total_antes, total_orcafascio_depois: ajuste.total_depois,
+        passadas_ajuste: ajuste.passos.filter((p) => p.passo === 2).length,
         ...(clienteLegado ? { aceite_mo: 'implicito_tela_antiga' } : {}),
       },
       atualizado_em: new Date().toISOString(),
@@ -337,7 +344,7 @@ Deno.serve(async (req: Request) => {
 
     const { error: updErr } = await admin.from('licitacoes').update({
       desconto_percentual: desconto,
-      valor_proposta_pavcon: valorAlvo,
+      valor_proposta_pavcon: valorReal,
       orcafascio_proposta_budget_id: novoBudgetId,
     }).eq('id', licitacaoId);
     if (updErr) throw updErr;
@@ -350,7 +357,8 @@ Deno.serve(async (req: Request) => {
       source_budget_id: sourceBudgetId,
       total_edital: calculo.total_edital,
       valor_calculado: calculo.total_proposta,
-      valor_aplicado: valorAlvo,
+      valor_aplicado: valorReal,
+      valor_alvo: valorAlvo,
       metodo,
       desconto_percentual: desconto,
       desconto_efetivo_global_pct: calculo.desconto_efetivo_global_pct,

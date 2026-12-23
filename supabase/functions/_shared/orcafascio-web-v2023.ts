@@ -814,9 +814,69 @@ export async function ajustarValorEstrito(
   opcoes: { pct?: number; tipo?: 3 | 4 } = {},
 ): Promise<ResultadoAjuste> {
   const base = `/v2023/orc/orcamentos/${budgetId}`;
+  const tipo = opcoes.tipo ?? 3;
   const erro = (status: number, msg: string, details: unknown) =>
     new OrcafascioV2023Error(status, `Ajustar valor não foi aplicado: ${msg}.`, details, `${base}/ajustar_valor_passo_1`);
 
+  if (opcoes.pct != null) {
+    const r = await umaPassadaAjuste(ctx, budgetId, tipo, { pct: opcoes.pct }, erro);
+    const alvo = Math.round(r.total_antes! * (1 - opcoes.pct / 100) * 100) / 100;
+    const tol = Math.max(1, alvo * 0.005);
+    const ok = r.total_depois != null && (tipo === 3
+      ? r.total_depois < r.total_antes! - 0.005 && r.total_depois >= alvo - tol
+      : Math.abs(r.total_depois - alvo) <= tol);
+    if (!ok) throw erro(200, `o total ficou em ${fmt(r.total_depois)} (antes ${fmt(r.total_antes)}, alvo ${precoBR(alvo)})`, r);
+    return r;
+  }
+
+  // Valor absoluto. Com "Somente Preços" o Orçafascio calcula o percentual
+  // sobre o TOTAL (antes − alvo)/antes e aplica só nos itens que não são mão de
+  // obra: o total cai menos que o pedido (Batalha 23/12/2026: pediu 443.542,84,
+  // ficou 452.961,99). Por isso o ajuste é feito em passadas: a primeira revela
+  // quanto do orçamento é descontável; as seguintes pedem um valor mais baixo
+  // para o que falta cair, até o total bater.
+  const tolFinal = Math.max(1, valorFinal * 0.0002);
+  const passos: PassoAjuste[] = [];
+  let pedido = valorFinal;
+  let antesOriginal: number | null = null;
+  let r: ResultadoAjuste | null = null;
+  for (let passada = 1; passada <= 4; passada++) {
+    r = await umaPassadaAjuste(ctx, budgetId, tipo, { valorFinal: pedido }, erro);
+    passos.push(...r.passos);
+    antesOriginal ??= r.total_antes;
+    const antes = r.total_antes, depois = r.total_depois;
+    if (antes == null || depois == null) throw erro(200, 'não li o total no Orçafascio', { passos });
+    const falta = depois - valorFinal;
+    if (Math.abs(falta) <= tolFinal || tipo === 4) break;
+    // fração aplicada nesta passada e parte descontável que ela revelou
+    const fracao = (antes - pedido) / antes;
+    const caiu = antes - depois;
+    if (Math.abs(fracao) < 1e-9 || Math.abs(caiu) < 0.005) break;
+    const descontavelDepois = caiu / fracao - caiu;
+    if (!(descontavelDepois > 0)) break;
+    pedido = Math.round((depois - falta * depois / descontavelDepois) * 100) / 100;
+    if (!(pedido > 0)) break;
+  }
+  const depois = r!.total_depois;
+  const tolAceite = Math.max(1, valorFinal * 0.002);
+  if (depois == null || Math.abs(depois - valorFinal) > tolAceite) {
+    throw erro(200, `o total ficou em ${fmt(depois)} (antes ${fmt(antesOriginal)}, alvo ${precoBR(valorFinal)})`,
+      { passos, total_antes: antesOriginal, total_depois: depois });
+  }
+  return { ...r!, passos, total_antes: antesOriginal, total_depois: depois };
+}
+
+const fmt = (v: number | null) => (v == null ? '?' : precoBR(v));
+
+/** Uma ida completa pelo assistente "Ajustar valor" (passo 1 → fim) e a releitura do total. */
+async function umaPassadaAjuste(
+  ctx: OpContext,
+  budgetId: string,
+  tipo: 3 | 4,
+  alvo: { pct?: number; valorFinal?: number },
+  erro: (status: number, msg: string, details: unknown) => OrcafascioV2023Error,
+): Promise<ResultadoAjuste> {
+  const base = `/v2023/orc/orcamentos/${budgetId}`;
   const p1 = await getCru(ctx, `${base}/ajustar_valor_passo_1`);
   if (p1.status !== 200) {
     throw erro(p1.status, (p1.location ?? '').includes('/login') ? 'sessão do Orçafascio expirou' : `o passo 1 respondeu ${p1.status}`, { location: p1.location });
@@ -824,18 +884,17 @@ export async function ajustarValorEstrito(
   const totalAntes = totalDaPagina(p1.texto);
   let form = lerFormulario(p1.texto, 'ajustar_valor_passo');
   if (!form) throw erro(200, 'o formulário do passo 1 não veio na página', { trecho: p1.texto.slice(0, 300) });
-  const tipo = opcoes.tipo ?? 3;
+  if (totalAntes == null) throw erro(200, 'não li o total atual no passo 1', { trecho: p1.texto.slice(0, 300) });
   definirCampo(form, 'type', String(tipo));
-  if (opcoes.pct != null) {
-    if (totalAntes == null) throw erro(200, 'não li o total atual no passo 1', { trecho: p1.texto.slice(0, 300) });
-    valorFinal = Math.round(totalAntes * (1 - opcoes.pct / 100) * 100) / 100;
+  if (alvo.pct != null) {
     definirCampo(form, 'report_pct', 'true');
-    definirCampo(form, 'discount', opcoes.pct >= 0 ? 'true' : 'false');
-    definirCampo(form, 'pct', precoBR(Math.abs(opcoes.pct)));
+    definirCampo(form, 'discount', alvo.pct >= 0 ? 'true' : 'false');
+    definirCampo(form, 'pct', precoBR(Math.abs(alvo.pct)));
   } else {
+    const v = alvo.valorFinal!;
     definirCampo(form, 'report_pct', 'false');
-    definirCampo(form, 'final_price', precoBR(valorFinal));
-    definirCampo(form, 'discount', totalAntes != null && valorFinal > totalAntes ? 'false' : 'true');
+    definirCampo(form, 'final_price', precoBR(v));
+    definirCampo(form, 'discount', v > totalAntes ? 'false' : 'true');
     definirCampo(form, 'pct', '');
   }
 
@@ -866,16 +925,6 @@ export async function ajustarValorEstrito(
 
   const depois = await getCru(ctx, `${base}/ajustar_valor_passo_1`);
   const totalDepois = depois.status === 200 ? totalDaPagina(depois.texto) : null;
-  const tolerancia = Math.max(1, valorFinal * 0.005);
-  // Percentual com "Somente Preços": a MO não muda, então o total fica entre
-  // o alvo cheio (tudo com pct%) e o total de antes.
-  const pctSemMo = opcoes.pct != null && tipo === 3 && totalAntes != null;
-  const fora = totalDepois == null || (pctSemMo
-    ? !(totalDepois < totalAntes! - 0.005 && totalDepois >= valorFinal - tolerancia)
-    : Math.abs(totalDepois - valorFinal) > tolerancia);
-  if (fora) {
-    throw erro(200, `o total ficou em ${totalDepois == null ? '?' : precoBR(totalDepois)} (antes ${totalAntes == null ? '?' : precoBR(totalAntes)}, alvo ${precoBR(valorFinal)})`, { passos, total_antes: totalAntes, total_depois: totalDepois });
-  }
   return { ...ultima, texto: ultima.texto.slice(0, 300), passos, total_antes: totalAntes, total_depois: totalDepois };
 }
 

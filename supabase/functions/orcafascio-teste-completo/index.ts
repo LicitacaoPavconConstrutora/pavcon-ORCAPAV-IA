@@ -44,7 +44,9 @@ import {
   createGroup,
   findCompositionByCode,
   findGroupByDescription,
+  findMyBaseResourceByCode,
   getComposition,
+  gravarPrecoInsumo,
   ROUNDING_TYPE,
 } from '../_shared/orcafascio-mybase.ts';
 
@@ -97,7 +99,7 @@ Deno.serve(async (req) => {
     .gt('expira_em', new Date().toISOString()).maybeSingle();
   if (!tok) return errorResponse(403, 'Proibido.');
 
-  let body: { acao?: string; budget_id?: string; pct?: number; tipo?: number; codigo?: string; id?: string };
+  let body: { acao?: string; budget_id?: string; pct?: number; tipo?: number; codigo?: string; id?: string; preco?: number; uf?: string };
   try { body = await req.json(); } catch { return errorResponse(400, 'JSON inválido.'); }
 
   const { data: credWeb } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
@@ -155,7 +157,34 @@ Deno.serve(async (req) => {
       return jsonResponse({ ok: true, por_codigo: porCodigo, por_id: porId });
     }
 
-    if (body.acao !== 'montar') return errorResponse(400, 'acao: montar | desconto | propria');
+    // Só leitura: um insumo próprio do MyBase (preços por UF, data, status).
+    if (body.acao === 'insumo_proprio') {
+      const { data: credApi } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
+        .eq('escopo', 'organizacional').eq('metadata->>auth_type', 'api').limit(1).maybeSingle();
+      if (!credApi) return errorResponse(422, 'Sem credencial da API paga (auth_type=api).');
+      const sApi = await authenticateOrcafascio(admin, credApi.id, { callerUserId, traceId });
+      const actx = { admin, session: sApi, credentialId: credApi.id, callerUserId, traceId };
+      const insumo = await findMyBaseResourceByCode(actx, String(body.codigo ?? '')).catch((e) => ({ erro: e instanceof Error ? e.message : String(e) }));
+      return jsonResponse({ ok: true, insumo });
+    }
+
+    // Grava o preço de UM insumo próprio do MyBase (escrita) e confere relendo.
+    if (body.acao === 'preco_insumo') {
+      const preco = Number(body.preco);
+      const uf = String(body.uf ?? 'PI').toUpperCase().slice(0, 2);
+      if (!body.codigo || !(preco > 0)) return errorResponse(400, 'codigo e preco > 0.');
+      const { data: credApi } = await admin.from('api_credentials').select('id').eq('provider', 'orcafascio').eq('ativo', true)
+        .eq('escopo', 'organizacional').eq('metadata->>auth_type', 'api').limit(1).maybeSingle();
+      if (!credApi) return errorResponse(422, 'Sem credencial da API paga (auth_type=api).');
+      const sApi = await authenticateOrcafascio(admin, credApi.id, { callerUserId, traceId });
+      const actx = { admin, session: sApi, credentialId: credApi.id, callerUserId, traceId };
+      const insumo = await findMyBaseResourceByCode(actx, String(body.codigo));
+      if (!insumo) return errorResponse(404, 'Insumo não encontrado no MyBase.');
+      const r = await gravarPrecoInsumo(actx, insumo, uf, preco);
+      return jsonResponse({ ...r, codigo: insumo.code, uf, preco });
+    }
+
+    if (body.acao !== 'montar') return errorResponse(400, 'acao: montar | desconto | propria | insumo_proprio | preco_insumo');
     const carimbo = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
 
     // 1) Orçamento, bases, BDI, encargos

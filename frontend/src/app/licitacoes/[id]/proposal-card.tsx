@@ -71,6 +71,8 @@ export function ProposalCard({
   const [motivoRevisao, setMotivoRevisao] = useState('');
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const [errorUrl, setErrorUrl] = useState<string | null>(null);
+  const [valorAlvoStr, setValorAlvoStr] = useState('');
   const [aviso, setAviso] = useState<string | null>(null);
   const [result, setResult] = useState<PropostaResult | null>(null);
   const [showTable, setShowTable] = useState(false);
@@ -96,12 +98,12 @@ export function ProposalCard({
     ultimaProposta.budget_id === proposta.orcafascio_proposta_budget_id;
   const fuiEuQueGerei = ultimaProposta?.criado_por === usuario?.id;
 
-  function handleCalc() {
-    if (!descontoValido) return;
+  function handleCalc(pct: number = desconto) {
+    if (!(Number.isFinite(pct) && pct > 0 && pct < 100)) return;
     setError(null);
     setAviso(null);
     startTransition(async () => {
-      const r = await calcularProposta(licitacaoId, desconto, descontoLinear);
+      const r = await calcularProposta(licitacaoId, pct, descontoLinear);
       if (r.error) {
         setError(r.error);
         setResult(null);
@@ -129,6 +131,7 @@ export function ProposalCard({
       'a divisão item a item segue o ajuste dele. O detalhamento da regra de MO fica no CSV.',
     )) return;
     setError(null);
+    setErrorUrl(null);
     setAviso(null);
     setCadastro(null);
     startTransition(async () => {
@@ -138,6 +141,7 @@ export function ProposalCard({
         ...(usarOverride ? { valorOverride: override, motivoOverride: motivoOverride.trim() } : {}),
       });
       if (r.error) {
+        setErrorUrl(r.budget_url ?? null);
         setError(
           r.error +
           (r.orientacao ? `\n\n${r.orientacao}` : '') +
@@ -269,6 +273,23 @@ export function ProposalCard({
     );
   }
 
+  // Sugestões: com o resultado calculado, o total para outro percentual é
+  // MO preservada + parcela descontável × (1 − p). Aproximado (o cálculo real
+  // trunca item a item); ao clicar, o OrçaPav recalcula exato.
+  const totalPara = (p: number) => result
+    ? result.custo_mo_preservado + result.custo_outros_descontavel * (1 - p / 100)
+    : null;
+  const SUGESTOES = [3, 5, 8, 10, 12, 15, 20];
+  const valorAlvo = parseNumero(valorAlvoStr);
+  const pctParaAlvo = result && Number.isFinite(valorAlvo) && valorAlvo > 0 && result.custo_outros_descontavel > 0
+    ? ((result.total_edital_com_bdi - valorAlvo) / result.custo_outros_descontavel) * 100
+    : null;
+  function escolherPct(p: number) {
+    const arred = Math.round(p * 10000) / 10000;
+    setDescontoStr(String(arred).replace('.', ','));
+    handleCalc(arred);
+  }
+
   // ---------------------------------------------------------------------------
   // Gerar / aprovar proposta
   // ---------------------------------------------------------------------------
@@ -300,6 +321,11 @@ export function ProposalCard({
           <p className="text-[11px] text-zinc-500">
             BDI: {bdiEdital != null ? `${bdiEdital.toFixed(2)}%` : 'não informado'}
           </p>
+          {result && Math.abs(result.total_edital_com_bdi - totalEdital) >= 0.01 && (
+            <p className="text-[11px] text-zinc-500" title="Soma de PU × quantidade com o PU truncado em 2 casas, item a item, como no Orçafascio.">
+              Planilha: {formatBRL(totalEdital)} · diferença {formatBRL(result.total_edital_com_bdi - totalEdital)} (arredondamento item a item)
+            </p>
+          )}
         </div>
         <div className="rounded-md border border-amber-200 bg-white p-3">
           <label className="text-[11px] uppercase tracking-wide text-zinc-500" htmlFor="desconto">
@@ -351,6 +377,56 @@ export function ProposalCard({
         </span>
       </label>
 
+      {podeEditar && bdiEdital != null && (
+        <div className="space-y-2 rounded-md border border-zinc-300 bg-white p-3 text-xs">
+          <p className="font-medium text-zinc-800">Sugestões de desconto</p>
+          <div className="flex flex-wrap gap-2">
+            {SUGESTOES.map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => escolherPct(p)}
+                disabled={isPending}
+                className={`rounded-md border px-2 py-1 text-left hover:bg-amber-100 disabled:opacity-50 ${
+                  desconto === p ? 'border-amber-500 bg-amber-100' : 'border-zinc-300 bg-zinc-50'
+                }`}
+              >
+                <span className="font-semibold text-zinc-900">{p}%</span>
+                {totalPara(p) != null && (
+                  <span className="block text-[10px] text-zinc-600">
+                    ≈ {formatBRL(totalPara(p)!)} ({(((result!.total_edital_com_bdi - totalPara(p)!) / result!.total_edital_com_bdi) * 100).toFixed(2)}% no total)
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <label htmlFor="valor-alvo" className="text-zinc-700">Chegar a um valor (ex.: lance final):</label>
+            <input
+              id="valor-alvo"
+              type="text"
+              inputMode="decimal"
+              value={valorAlvoStr}
+              onChange={(e) => setValorAlvoStr(e.target.value)}
+              placeholder="R$"
+              className="w-36 rounded border border-zinc-300 px-2 py-1"
+            />
+            {!result && valorAlvoStr && <span className="text-zinc-500">Calcule uma vez com qualquer % para o OrçaPav achar o desconto.</span>}
+            {pctParaAlvo != null && (
+              pctParaAlvo > 0 && pctParaAlvo < 100 ? (
+                <button type="button" onClick={() => escolherPct(pctParaAlvo)} disabled={isPending}
+                  className="rounded-md border border-amber-500 bg-amber-100 px-2 py-1 font-medium text-amber-900 hover:bg-amber-200 disabled:opacity-50">
+                  Usar {pctParaAlvo.toFixed(4).replace('.', ',')}%
+                </button>
+              ) : (
+                <span className="text-red-700">Valor fora do alcance sem mexer na mão de obra.</span>
+              )
+            )}
+          </div>
+          {!result && <p className="text-[10px] text-zinc-500">Clique num percentual para calcular; depois aparecem os totais de cada sugestão.</p>}
+        </div>
+      )}
+
       {precisaAceite && (
         <label className="flex cursor-pointer items-start gap-2 rounded-md border border-amber-300 bg-white p-3 text-xs">
           <input
@@ -400,12 +476,21 @@ export function ProposalCard({
         </div>
       )}
 
-      {error && <div className="whitespace-pre-line rounded-md bg-red-50 p-3 text-sm text-red-800">{error}</div>}
+      {error && (
+        <div className="whitespace-pre-line rounded-md bg-red-50 p-3 text-sm text-red-800">
+          {error}
+          {errorUrl && (
+            <a href={errorUrl} target="_blank" rel="noreferrer" className="mt-2 block font-medium underline">
+              Abrir a cópia no Orçafascio
+            </a>
+          )}
+        </div>
+      )}
       {aviso && <div className="rounded-md bg-emerald-50 p-3 text-sm text-emerald-900">{aviso}</div>}
 
       <div className="flex flex-wrap items-center gap-2">
         <button
-          onClick={handleCalc}
+          onClick={() => handleCalc()}
           disabled={isPending || !descontoValido || bdiEdital == null}
           className="ds-btn ds-btn-p"
         >
@@ -446,19 +531,21 @@ export function ProposalCard({
           ) : (
             <p className="font-semibold text-amber-900">Última tentativa ainda em andamento ou interrompida.</p>
           )}
-          {(cadastro?.budget_url ?? (ultimaProposta?.status === 'verificada' ? ultimaProposta.url_final : null)) && (
+          {(cadastro?.budget_url ?? ultimaProposta?.url_final ??
+            (ultimaProposta?.budget_id ? `https://app.orcafascio.com/orc/orcamentos/${ultimaProposta.budget_id}` : null)) && (
             <a
-              href={(cadastro?.budget_url ?? ultimaProposta?.url_final) as string}
+              href={(cadastro?.budget_url ?? ultimaProposta?.url_final ??
+                `https://app.orcafascio.com/orc/orcamentos/${ultimaProposta?.budget_id}`) as string}
               target="_blank"
               rel="noreferrer"
               className="block rounded-md bg-white px-3 py-2 text-xs text-purple-800 underline hover:bg-purple-100"
             >
-              Abrir a proposta no Orçafascio
+              {ultimaProposta?.status === 'falhou' && !cadastro ? 'Abrir a cópia no Orçafascio' : 'Abrir a proposta no Orçafascio'}
             </a>
           )}
           {(cadastro?.valor_aplicado ?? ultimaProposta?.valor_aplicado) != null && (
             <p className="text-xs text-purple-800">
-              Valor aplicado: <strong>{formatBRL((cadastro?.valor_aplicado ?? ultimaProposta?.valor_aplicado) as number)}</strong>
+              Valor no Orçafascio: <strong>{formatBRL((cadastro?.valor_aplicado ?? ultimaProposta?.valor_aplicado) as number)}</strong>
             </p>
           )}
           {propostaVerificada && podeAprovar && !fuiEuQueGerei && (

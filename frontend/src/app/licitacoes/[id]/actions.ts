@@ -1248,6 +1248,7 @@ export async function cadastrarPropostaOrcafascio(
       codigo: det.codigo as string | undefined,
       trace_id: det.trace_id as string | undefined,
       orientacao: (det.orientacao as string | null | undefined) ?? null,
+      budget_url: (det.budget_url as string | null | undefined) ?? undefined,
     };
   }
   return {
