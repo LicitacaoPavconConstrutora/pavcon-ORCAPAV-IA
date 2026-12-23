@@ -408,6 +408,62 @@ export async function ajustarInicialAoOrgao(
 }
 
 /**
+ * O agente inclui na proposta inicial (Orçafascio) os itens do edital que não
+ * entraram no cadastro: cada um vira insumo próprio com o preço do edital, no
+ * mesmo número de item. Itens com preço zero só são informados.
+ */
+export async function completarOrcamentoOrcafascio(
+  licitacaoId: string,
+): Promise<AutoFixResult & { adicionados?: number; nao_entraram?: string[]; zerados?: string[] }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
+  const supabase = await createClient();
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return { error: 'Não autenticado.' };
+  const { data: creds } = await createAdminClient()
+    .from('api_credentials')
+    .select('id, metadata, escopo, owner_id')
+    .eq('provider', 'orcafascio')
+    .eq('ativo', true);
+  const cred = (creds ?? []).find(
+    (c) => (c.metadata as { auth_type?: string } | null)?.auth_type === 'web' &&
+      (c.escopo !== 'pessoal' || c.owner_id === session.user.id),
+  );
+  if (!cred) return { error: 'Não há login do Orçafascio cadastrado no sistema.' };
+  const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/orcafascio-completar-orcamento`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ licitacao_id: licitacaoId, credential_id: cred.id }),
+  });
+  let body: Record<string, unknown> = {};
+  try { body = JSON.parse(await res.text()); } catch { /* resposta não-JSON */ }
+  if (!res.ok) return { error: (body.error as string) ?? `O Orçafascio não aceitou (${res.status}).` };
+  revalidatePath(`/licitacoes/${licitacaoId}`);
+  const fmt = (n: number) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const adic = (body.adicionados as Array<{ item_codigo: string }>) ?? [];
+  const nao = (body.nao_entraram as Array<{ item_codigo: string; motivo: string }>) ?? [];
+  const zer = (body.zerados as Array<{ item_codigo: string; codigo: string; base: string }>) ?? [];
+  const partes: string[] = [];
+  if (adic.length > 0) {
+    partes.push(`Incluí ${adic.length} item(ns) que faltavam no Orçafascio, com o preço do edital: ${adic.map((a) => a.item_codigo).join(', ')}. ` +
+      `O total foi de ${fmt(Number(body.total_antes))} para ${fmt(Number(body.total_depois))}.`);
+  }
+  if (nao.length > 0) partes.push(`Não consegui incluir: ${nao.map((n) => `${n.item_codigo} (${n.motivo})`).join('; ')}.`);
+  if (zer.length > 0) {
+    partes.push(`Com preço zero no Orçafascio: ${zer.map((z) => `${z.item_codigo} (${z.base} ${z.codigo})`).join(', ')}. ` +
+      'A tabela de preços usada não tem preço para esse código; ele precisa ser trocado no Orçafascio.');
+  }
+  return {
+    ok: true,
+    adicionados: adic.length,
+    nao_entraram: nao.map((n) => n.item_codigo),
+    zerados: zer.map((z) => z.item_codigo),
+    mensagem: partes.join(' ') || 'Não faltava nenhum item do edital no Orçafascio.',
+    mudancas: adic.length,
+  };
+}
+
+/**
  * AUTO-FIX 6: Despacha por tipo de diagnóstico.
  * Cada `tipo` mapeia pra uma função específica.
  *

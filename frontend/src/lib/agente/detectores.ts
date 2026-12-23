@@ -509,8 +509,8 @@ function detectarFaltandoNoOrcafascio(ctx: ContextoAnalise): Diagnostico[] {
     titulo: `${f.length} item(ns) do edital não entraram no Orçafascio (${brl(soma)})`,
     mensagem: f.slice(0, 10).map((i) => `${i.item_codigo} ${i.descricao.slice(0, 60)} (${brl(i.total_edital)})`).join('; ') +
       (f.length > 10 ? ` e mais ${f.length - 10}.` : '.'),
-    sugestao: 'Esses itens precisam entrar no Orçafascio com a mesma numeração do edital. Depois eu confiro de novo.',
-    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
+    sugestao: 'Vou incluir esses itens no Orçafascio com o preço do edital, no mesmo número de item.',
+    acao_acionavel: { tipo: 'completar_orcamento', params: {}, label: '➕ Incluir os itens que faltam' },
     contexto: { itens: f.slice(0, 30) },
   }];
 }
