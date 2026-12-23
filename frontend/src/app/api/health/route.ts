@@ -18,7 +18,12 @@ export async function GET() {
   }));
   const allSet = status.every((s) => s.set);
   return NextResponse.json(
-    { ok: allSet, env: status, runtime: 'nodejs', nextVersion: '16' },
-    { status: allSet ? 200 : 500 },
+    {
+      ok: allSet, env: status, runtime: 'nodejs', nextVersion: '16',
+      // Identifica a publicação no ar: a tela compara com a que carregou e se
+      // recarrega quando há versão nova (ver components/versao-nova.tsx).
+      versao: process.env.VERCEL_DEPLOYMENT_ID ?? process.env.VERCEL_GIT_COMMIT_SHA ?? null,
+    },
+    { status: allSet ? 200 : 500, headers: { 'Cache-Control': 'no-store' } },
   );
 }

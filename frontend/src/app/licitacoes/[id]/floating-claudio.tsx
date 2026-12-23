@@ -12,6 +12,7 @@ import {
   salvarMapeamentosCodes,
 } from '@/lib/agente/auto-fixes';
 import { autoCorrigirComIA, type ChatMensagem, chatComClaudio } from '@/lib/agente/chat';
+import { recarregarSeVersaoAntiga } from '@/components/versao-nova';
 
 interface Diagnostico {
   id: number;
@@ -122,7 +123,9 @@ export function FloatingClaudio({ licitacaoId }: Props) {
   const [diagnosticos, setDiagnosticos] = useState<Diagnostico[]>([]);
   const [carregando, setCarregando] = useState(true);
   const [isPending, startTransition] = useTransition();
-  const [erro, setErro] = useState<string | null>(null);
+  const [erro, setErroBruto] = useState<string | null>(null);
+  // Tela desatualizada (versão nova publicada): recarrega em vez de mostrar o erro.
+  const setErro = (m: string | null) => { if (!recarregarSeVersaoAntiga(m)) setErroBruto(m); };
   const [sucesso, setSucesso] = useState<string | null>(null);
 
   // Chat state

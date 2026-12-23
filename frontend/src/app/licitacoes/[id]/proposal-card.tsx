@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useTransition } from 'react';
 import { formatBRL } from '@/lib/utils';
+import { recarregarSeVersaoAntiga } from '@/components/versao-nova';
 import {
   abrirNovaRevisao,
   aprovarProposta,
@@ -70,7 +71,9 @@ export function ProposalCard({
   const [motivoOverride, setMotivoOverride] = useState('');
   const [motivoRevisao, setMotivoRevisao] = useState('');
   const [isPending, startTransition] = useTransition();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorBruto] = useState<string | null>(null);
+  // Tela desatualizada (versão nova publicada): recarrega em vez de mostrar o erro.
+  const setError = (m: string | null) => { if (!recarregarSeVersaoAntiga(m)) setErrorBruto(m); };
   const [errorUrl, setErrorUrl] = useState<string | null>(null);
   const [valorAlvoStr, setValorAlvoStr] = useState('');
   // Valor exato pedido (ex.: lance final); quando definido, o servidor acha o %.
