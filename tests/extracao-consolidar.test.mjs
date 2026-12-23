@@ -77,3 +77,55 @@ test('regras de fonte/classe: cópia do frontend idêntica à da Edge Function',
   const b = await readFile(new URL('../frontend/src/lib/fonte.ts', import.meta.url), 'utf8');
   assert.equal(b, a);
 });
+
+test('caso Várzea: planilha repetida no PDF — fica a cópia com preço, saem quantitativos, cronograma e cópia sem BDI', () => {
+  const s = (codigo, total, qtd, extra = {}) =>
+    ({ item_codigo: codigo, tipo: 'servico', descricao: `Demolição ${codigo}`, quantidade: qtd, preco_total: total, codigo: '97622', ...extra });
+  const r = consolidarBlocos([
+    // 91–96: planilha de quantitativos (sem preço), começa no meio (1.1.5)
+    { arquivo_ordem: 1, pagina_inicio: 91, pagina_fim: 96, itens: [s('1.1.5', null, 9.07), s('1.2.1', null, 10.69)] },
+    // 103–108: planilha com preço (a de verdade)
+    { arquivo_ordem: 1, pagina_inicio: 103, pagina_fim: 108,
+      cabecalho: { bases_utilizadas: ['SINAPI', 'ORSE'], valor_total_com_bdi: 300 },
+      itens: [grp('1', 300), grp('1.1', 100), s('1.1.5', 100, 9.07), grp('1.2', 200), s('1.2.1', 200, 10.69)] },
+    // 115–120: cronograma (só grupos)
+    { arquivo_ordem: 1, pagina_inicio: 115, pagina_fim: 120, itens: [grp('1', 300), grp('1.1', 100), grp('1.2', 200)] },
+    // 265–270: mesma planilha sem BDI (mesmos serviços e quantidades, outros preços)
+    { arquivo_ordem: 1, pagina_inicio: 265, pagina_fim: 270, itens: [s('1.1.5', 81.38, 9.07), s('1.2.1', 162.76, 10.69)] },
+  ]);
+  assert.deepEqual(r.itens.map((i) => i.item_codigo), ['1', '1.1', '1.1.5', '1.2', '1.2.1']);
+  assert.equal(r.validacao.total_servicos, 300);
+  assert.equal(r.validacao.incompleta, false);
+  assert.ok(r.avisos.some((a) => a.includes('mais de uma vez') && a.includes('103–108')));
+  // Sem fonte na linha + código numérico + edital com SINAPI → SINAPI
+  assert.ok(r.itens.filter((i) => i.tipo_linha === 'servico').every((i) => i.fonte === 'SINAPI'));
+});
+
+test('lotes de obras diferentes com numeração reiniciada são mantidos', () => {
+  const s = (codigo, total, qtd) => ({ item_codigo: codigo, tipo: 'servico', descricao: 'Patrolamento', quantidade: qtd, preco_total: total, fonte: 'SICRO3', codigo: '4011209' });
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 2, itens: [grp('1', 100), s('1.1', 100, 1200)] },
+    { arquivo_ordem: 1, pagina_inicio: 3, pagina_fim: 4, itens: [grp('1', 300), s('1.1', 300, 3600)] },
+  ]);
+  assert.equal(r.itens.filter((i) => i.tipo_linha === 'servico').length, 2);
+  assert.equal(r.validacao.total_servicos, 400);
+});
+
+test('composição do SINAPI detalhada no anexo continua SINAPI; código próprio vira PROPRIA', () => {
+  const r = consolidarBlocos([
+    { arquivo_ordem: 1, pagina_inicio: 1, pagina_fim: 6, cabecalho: { bases_utilizadas: ['SINAPI'] },
+      itens: [
+        { item_codigo: '1.1', tipo: 'servico', descricao: 'Alvenaria', quantidade: 2, preco_total: 20, codigo: '103330' },
+        { item_codigo: '1.2', tipo: 'servico', descricao: 'Ducha', quantidade: 1, preco_total: 30, codigo: 'C1151_ADAP' },
+      ],
+      composicoes: [
+        { codigo: '103330', itens: [{ classe: 'MATERIAL', descricao: 'Bloco', coeficiente: 12.5 }] },
+        { codigo: 'C1151_ADAP', itens: [{ classe: 'MATERIAL', descricao: 'Ducha', coeficiente: 1 }] },
+      ] },
+  ]);
+  const [a, b] = r.itens;
+  assert.equal(a.fonte, 'SINAPI');
+  assert.equal(a.subitens.length, 0);
+  assert.equal(b.fonte, 'PROPRIA');
+  assert.equal(b.subitens.length, 1);
+});

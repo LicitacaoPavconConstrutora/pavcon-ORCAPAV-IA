@@ -138,6 +138,95 @@ function mesclarCabecalho(blocos: BlocoResultado[]): Record<string, unknown> {
   return out;
 }
 
+interface Trecho {
+  itens: ItemFinal[];
+  comPreco: number;
+  chaves: Set<string>;
+  paginas: string;
+}
+
+/**
+ * Divide os itens em trechos onde a numeração recomeça (um item_codigo que já
+ * apareceu no trecho atual abre outro) e fica com a planilha de verdade:
+ * - principal: o trecho com mais serviços com preço;
+ * - outros trechos com preço entram só se forem conteúdo diferente — menos da
+ *   metade dos serviços com a mesma descrição E quantidade da principal
+ *   (lotes de obras diferentes repetem serviços, mas não as quantidades);
+ * - trechos sem serviço com preço (quantitativos, cronograma) saem.
+ * Exportada para teste.
+ */
+export function separarCopiasDaPlanilha(itens: ItemFinal[], avisos: string[]): ItemFinal[] {
+  const trechos: Trecho[] = [];
+  let atual: ItemFinal[] = [];
+  let codigos = new Set<string>();
+  const fechar = () => {
+    if (atual.length === 0) return;
+    const servicos = atual.filter((i) => i.tipo_linha === 'servico');
+    const comPreco = servicos.filter((i) =>
+      (i.preco_total != null && i.preco_total > 0) ||
+      (i.quantidade != null && i.preco_unitario_com_bdi != null && i.preco_unitario_com_bdi > 0)).length;
+    const chaves = new Set(servicos.map((i) =>
+      `${(i.descricao ?? '').slice(0, 50).toUpperCase().replace(/\s+/g, ' ').trim()}|${i.quantidade ?? ''}`));
+    const blocos = atual.map((i) => String(i.metadata.pagina_bloco ?? ''));
+    const ini = blocos[0]?.split('-')[0] ?? '?';
+    const fim = blocos[blocos.length - 1]?.split('-')[1] ?? '?';
+    trechos.push({ itens: atual, comPreco, chaves, paginas: `${ini}–${fim}` });
+  };
+  // Numa planilha a numeração só cresce (1, 1.1, 1.1.1, 1.1.2, 1.2 …). Quando
+  // volta para trás ou repete, começou outra cópia (ou outro lote). Códigos que
+  // não são numéricos ("1,00", "96555_ADAP") não decidem nada.
+  const chaveNum = (c: string): number[] | null =>
+    /^\d+(\.\d+)*$/.test(c.trim()) ? c.trim().split('.').map(Number) : null;
+  const menorOuIgual = (a: number[], b: number[]) => {
+    for (let k = 0; k < Math.min(a.length, b.length); k++) {
+      if (a[k] !== b[k]) return a[k] < b[k];
+    }
+    return a.length <= b.length;
+  };
+  let anterior: number[] | null = null;
+  for (const it of itens) {
+    const k = chaveNum(it.item_codigo);
+    if (k && anterior && menorOuIgual(k, anterior)) {
+      fechar();
+      atual = [];
+      codigos = new Set();
+    }
+    atual.push(it);
+    codigos.add(it.item_codigo);
+    if (k) anterior = k;
+  }
+  fechar();
+  if (trechos.length <= 1) return itens;
+
+  const principal = trechos.reduce((a, b) => (b.comPreco > a.comPreco ? b : a));
+  if (principal.comPreco === 0) return itens; // planilha sem preço nenhum: não há o que escolher
+
+  const ficam = new Set<Trecho>([principal]);
+  const descartes: string[] = [];
+  for (const t of trechos) {
+    if (t === principal) continue;
+    if (t.comPreco === 0) {
+      descartes.push(`páginas ${t.paginas} (${t.itens.length} linhas, sem preço — quantitativos ou cronograma)`);
+      continue;
+    }
+    let iguais = 0;
+    for (const k of t.chaves) if (principal.chaves.has(k)) iguais++;
+    if (t.chaves.size > 0 && iguais / t.chaves.size >= 0.5) {
+      descartes.push(`páginas ${t.paginas} (${t.itens.length} linhas, cópia da planilha com os mesmos serviços e quantidades)`);
+      continue;
+    }
+    ficam.add(t);
+  }
+  if (descartes.length > 0) {
+    avisos.push(
+      `O PDF traz a planilha mais de uma vez. Usada a das páginas ${principal.paginas}` +
+        (ficam.size > 1 ? ` (e ${ficam.size - 1} outro(s) trecho(s) com conteúdo diferente)` : '') +
+        `; ignoradas: ${descartes.join('; ')}.`,
+    );
+  }
+  return trechos.filter((t) => ficam.has(t)).flatMap((t) => t.itens);
+}
+
 export function consolidarBlocos(blocosEntrada: BlocoResultado[]): Consolidado {
   const blocos = [...blocosEntrada].sort((a, b) =>
     a.arquivo_ordem - b.arquivo_ordem || a.pagina_inicio - b.pagina_inicio);
@@ -222,6 +311,38 @@ export function consolidarBlocos(blocosEntrada: BlocoResultado[]): Consolidado {
   }
   if (duplicadosRemovidos > 0) {
     avisos.push(`${duplicadosRemovidos} linha(s) repetida(s) na virada de página foram removidas.`);
+  }
+
+  // ---- Cópias da planilha no mesmo PDF -------------------------------------
+  // Editais costumam trazer a planilha mais de uma vez: sem preços
+  // (quantitativos), com preços, sem BDI, cronograma (só grupos). VARZEA
+  // BRANCA (22/12/2026): páginas 91–102 sem preço, 103–114 com preço
+  // (R$ 763.434,13 = total do grupo 1), 115–120 só grupos, 265–282 sem BDI —
+  // somadas davam R$ 1,78 mi. Cada cópia recomeça a numeração; fica a que tem
+  // mais serviços com preço, e as outras só se forem conteúdo diferente
+  // (lote distinto: descrição+quantidade não se repetem).
+  const selecionados = [...separarCopiasDaPlanilha(itens, avisos)];
+  itens.length = 0;
+  itens.push(...selecionados);
+
+  // ---- Fonte não escrita na linha -------------------------------------------
+  // Muitas planilhas não têm coluna de fonte (a base vem no cabeçalho). Código
+  // numérico de 4 a 6 dígitos num edital com SINAPI é SINAPI. Precisa vir ANTES
+  // de ligar as composições próprias: o anexo de composições analíticas também
+  // detalha composições do SINAPI, e "tem detalhamento" não quer dizer "própria".
+  const bases = Array.isArray(cabecalho.bases_utilizadas)
+    ? (cabecalho.bases_utilizadas as unknown[]).map((b) => String(b).toUpperCase())
+    : [];
+  if (bases.length === 0 || bases.some((b) => b.startsWith('SINAPI'))) {
+    let inferidos = 0;
+    for (const it of itens) {
+      if (it.tipo_linha === 'servico' && it.fonte == null && it.codigo && /^\d{4,6}$/.test(it.codigo.trim())) {
+        it.fonte = 'SINAPI';
+        it.metadata.fonte_inferida = 'SINAPI (código numérico; a planilha não traz a fonte na linha)';
+        inferidos++;
+      }
+    }
+    if (inferidos > 0) avisos.push(`${inferidos} serviço(s) sem fonte na linha tratados como SINAPI pelo código numérico.`);
   }
 
   // ---- item_codigo único (numeração que reinicia por etapa) ----------------
