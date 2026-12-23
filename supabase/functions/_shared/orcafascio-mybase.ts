@@ -370,6 +370,62 @@ export async function createResource(
   );
 }
 
+/** Resultado de uma tentativa de gravar preço num insumo do MyBase. */
+export interface TentativaPreco {
+  formato: string;
+  status: number;
+  preco_lido: number | null;
+  resposta: unknown;
+}
+
+/**
+ * Grava o preço de um insumo do MyBase e confere relendo.
+ *
+ * OBSERVADO (TESTE BATALHA, 23/12/2026): o POST de criação responde 201 mas
+ * salva `locals: {UF: {pnd: 0, ...}}` mesmo recebendo o preço — todo insumo
+ * próprio e todo valor fechado entrava zerado no orçamento. Aqui tenta, em
+ * ordem, os formatos de edição (PUT/PATCH) até um deles ficar gravado de
+ * verdade; a releitura é o juiz, não o status HTTP.
+ */
+export async function gravarPrecoInsumo(
+  ctx: OpContext,
+  resource: ResourceRecord,
+  uf: string,
+  preco: number,
+): Promise<{ ok: boolean; formato: string | null; tentativas: TentativaPreco[] }> {
+  const valores = { pnd: preco, pd: preco, pndi: preco, pdi: preco };
+  const texto = (n: number) => n.toFixed(2).replace('.', ',');
+  const valoresTexto = { pnd: texto(preco), pd: texto(preco), pndi: texto(preco), pdi: texto(preco) };
+  const base = {
+    group_id: resource.group_id, code: resource.code, second_code: resource.second_code ?? '',
+    description: resource.description, type: resource.type, unit: resource.unit,
+    status: resource.status ?? true, note: resource.note ?? '',
+  };
+  const formatos: Array<[string, 'PUT' | 'PATCH', Record<string, unknown>]> = [
+    ['PUT completo (local + locals + campos soltos)', 'PUT', { ...base, local: uf, locals: { [uf]: valores }, ...valores }],
+    ['PUT só locals', 'PUT', { locals: { [uf]: valores } }],
+    ['PUT local + campos soltos', 'PUT', { local: uf, ...valores }],
+    ['PUT dentro de "resource"', 'PUT', { resource: { ...base, local: uf, locals: { [uf]: valores }, ...valores } }],
+    ['PUT com vírgula decimal', 'PUT', { ...base, local: uf, locals: { [uf]: valoresTexto }, ...valoresTexto }],
+    ['PATCH completo', 'PATCH', { ...base, local: uf, locals: { [uf]: valores }, ...valores }],
+  ];
+  const tentativas: TentativaPreco[] = [];
+  for (const [formato, metodo, corpo] of formatos) {
+    const r = await orcafascioFetch(
+      ctx.admin,
+      ctx.credentialId,
+      `/base/mybase/resources/${resource.id}`,
+      { method: metodo, body: JSON.stringify(corpo) },
+      { session: ctx.session, callerUserId: ctx.callerUserId, licitacaoId: ctx.licitacaoId ?? null, traceId: ctx.traceId },
+    );
+    const relido = await findMyBaseResourceByCode(ctx, resource.code).catch(() => null);
+    const lido = relido ? Number(relido.locals?.[uf]?.pnd ?? 0) : null;
+    tentativas.push({ formato, status: r.status, preco_lido: lido, resposta: r.json ?? r.rawText.slice(0, 200) });
+    if (lido != null && Math.abs(lido - preco) < 0.005) return { ok: true, formato, tentativas };
+  }
+  return { ok: false, formato: null, tentativas };
+}
+
 export async function deleteResource(ctx: OpContext, id: string): Promise<void> {
   await expectOk(
     ctx,

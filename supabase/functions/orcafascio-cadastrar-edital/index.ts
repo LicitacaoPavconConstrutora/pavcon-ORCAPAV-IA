@@ -64,6 +64,7 @@ import {
   findCompositionByCode,
   findGroupByDescription,
   findMyBaseResourceByCode,
+  gravarPrecoInsumo,
   fonteToBank,
   OrcafascioApiError,
   pickUF,
@@ -129,10 +130,13 @@ async function upsertPricedResource(
     // e agora temos um preço de verdade, apaga e recria. Do contrário
     // reusa — evita apagar/recriar resources à toa em todo run.
     const existingPnd = Number(existing.locals?.[opts.uf]?.pnd ?? 0);
-    if (existingPnd > 0 || opts.preco === 0) {
+    if (Math.abs(existingPnd - opts.preco) < 0.005 || opts.preco === 0) {
       return { resource_code: existing.code };
     }
-    await deleteResource(ctx, existing.id);
+    // Preço zerado ou diferente: grava por edição (PUT) e confere relendo.
+    const r = await gravarPrecoInsumo(ctx, existing, opts.uf, opts.preco);
+    if (!r.ok) throw new Error(`o Orçafascio não gravou o preço de ${opts.code} (${r.tentativas.map((t) => `${t.formato}: ${t.status}`).join('; ')})`);
+    return { resource_code: existing.code };
   }
   const resource = await createResource(ctx, {
     group_id: opts.groupId,
@@ -149,6 +153,12 @@ async function upsertPricedResource(
     pdi: opts.preco,
     note: opts.note,
   });
+  // OBSERVADO: o POST responde 201 mas salva o preço zerado. Grava por PUT e
+  // confere relendo — sem isso todo insumo próprio entrava R$ 0 no orçamento.
+  if (opts.preco > 0 && Math.abs(Number(resource.locals?.[opts.uf]?.pnd ?? 0) - opts.preco) >= 0.005) {
+    const r = await gravarPrecoInsumo(ctx, resource, opts.uf, opts.preco);
+    if (!r.ok) throw new Error(`o Orçafascio não gravou o preço de ${opts.code} (${r.tentativas.map((t) => `${t.formato}: ${t.status}`).join('; ')})`);
+  }
   return { resource_code: resource.code };
 }
 
@@ -1087,7 +1097,10 @@ Deno.serve(async (req: Request) => {
                 'da planilha oficial). Substitua por insumos reais quando/se a planilha auxiliar ' +
                 'do órgão for localizada.',
             });
-            itemsParaApi.push({ bank: 'MYBASE', code: resource_code, qty: 1, type: 'resource' });
+            // NÃO entra na composição: o Orçafascio recusa a base MYBASE dentro
+            // de composição (108 tentativas, todas "Base not found"). O Passo 2
+            // põe este insumo direto no orçamento, no lugar da composição.
+            void resource_code;
 
             // Grava também na NOSSA tabela (composicao_propria_itens) — sem
             // isso, composicoesVazias (frontend/src/lib/agente/actions.ts)
@@ -1119,8 +1132,8 @@ Deno.serve(async (req: Request) => {
 
             warnings.push(
               `Composição "${codigo}" (${(comp.descricao ?? '').slice(0, 60)}): sem detalhamento no JSON do edital — ` +
-                `preenchida com o preço já extraído da planilha oficial (R$ ${precoConhecido.toFixed(2)}, sem BDI) ` +
-                'como item único. Substitua pelos insumos reais no Orçafascio quando localizar a planilha auxiliar do órgão.',
+                `vai ao orçamento como insumo próprio com o preço da planilha oficial (R$ ${precoConhecido.toFixed(2)}, sem BDI). ` +
+                'Substitua pelos insumos reais no Orçafascio quando localizar a planilha auxiliar do órgão.',
             );
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -1176,8 +1189,16 @@ Deno.serve(async (req: Request) => {
         // detalhamento no edital): é um resource do MyBase, não de banco
         // público. Sem isto, ao rodar o Passo 1 de novo ia como OUTROS.
         if (s.codigo.startsWith('FALLBACK_')) {
-          itemPayloadToSub.set(`MYBASE/${s.codigo}`, s);
-          itemsParaApi.push({ bank: 'MYBASE', code: s.codigo, qty: s.coeficiente, type: 'resource' });
+          // Insumo de valor fechado: vai direto ao orçamento no Passo 2
+          // (a composição não aceita a base MYBASE). Só garante o preço.
+          try {
+            await upsertPricedResource(ctx, {
+              code: s.codigo, description: s.descricao ?? descricao, unit: s.unidade ?? unidade, uf,
+              groupId: grupo.id, preco: Number(s.preco_unitario ?? 0), note: 'Valor fechado do edital.',
+            });
+          } catch (e) {
+            warnings.push(`Insumo "${s.codigo}": não consegui gravar o preço (${e instanceof Error ? e.message.slice(0, 120) : String(e)}).`);
+          }
           continue;
         }
         if (s.fonte === 'PROPRIA') {
