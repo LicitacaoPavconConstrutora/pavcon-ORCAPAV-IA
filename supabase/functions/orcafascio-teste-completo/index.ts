@@ -75,7 +75,9 @@ const temPreco = (a: Achado) => /\d/.test(a.pr_unitario ?? '') && !/sem valor/i.
 async function primeiro(ctx: OpContext, budgetId: string, banco: string, classe: 'composicao' | 'insumo', field: 'codigo' | 'descricao', termos: string[], log: unknown[]): Promise<Achado | null> {
   for (const t of termos) {
     const res = await buscar(ctx, budgetId, banco, classe, field, t);
-    const ok = res.find((a) => temPreco(a) && (field !== 'codigo' || a.codigo === t)) ?? null;
+    // Insumo SINAPI vem com 8 dígitos ("00000370"): compara sem os zeros à esquerda.
+    const semZeros = (c: string) => c.replace(/^0+(?=\d)/, '');
+    const ok = res.find((a) => temPreco(a) && (field !== 'codigo' || semZeros(a.codigo) === semZeros(t))) ?? null;
     log.push({ banco, classe, field, termo: t, resultados: res.length, escolhido: ok ? `${ok.codigo} ${ok.descricao.slice(0, 60)} (${ok.pr_unitario})` : null });
     if (ok) return ok;
   }
@@ -194,8 +196,9 @@ Deno.serve(async (req) => {
           unit: 'M2', local: UF, rounding_type: ROUNDING_TYPE.TRUNCAR_2_CASAS, is_sicro: false,
           note: 'Criada pela função de teste do OrçaPav (23/12/2026).',
         } as Parameters<typeof createComposition>[1]);
-        const vSinapi = (bases as { aplicadas?: Array<{ nome: string; data?: string }> })?.aplicadas?.find?.((b) => b.nome === 'SINAPI')?.data ?? '';
-        try { await addBasesToComposition(actx, comp.id, [{ name: 'SINAPI', local: UF, version: vSinapi, status: true }] as never); }
+        // Mesmo formato que o Passo 1 usa e o Orçafascio aceita: versão + encargos.
+        const vSinapi = (bases as { versoes?: Record<string, string | null> }).versoes?.SINAPI ?? '';
+        try { await addBasesToComposition(actx, comp.id, [{ name: 'SINAPI', local: UF, version: vSinapi, status: true, with_labor_charges: true }] as never); }
         catch (e) { log.push({ etapa: 'propria_bases', erro: e instanceof Error ? e.message : String(e) }); }
         const itensP: Array<{ payload: Record<string, unknown>; ok?: boolean; erro?: string }> = [];
         const subitens: Array<Record<string, unknown>> = [];
