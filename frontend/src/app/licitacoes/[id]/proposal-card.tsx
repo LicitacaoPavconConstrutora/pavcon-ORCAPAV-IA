@@ -78,6 +78,7 @@ export function ProposalCard({
   const [aviso, setAviso] = useState<string | null>(null);
   const [result, setResult] = useState<PropostaResult | null>(null);
   const [showTable, setShowTable] = useState(false);
+  const [mostrarIguais, setMostrarIguais] = useState(false);
   const [cadastro, setCadastro] = useState<{
     budget_url?: string;
     valor_aplicado?: number;
@@ -326,8 +327,10 @@ export function ProposalCard({
             BDI: {bdiEdital != null ? `${bdiEdital.toFixed(2)}%` : 'não informado'}
           </p>
           {totalInicial != null && Math.abs(totalInicial - totalEdital) >= 0.01 && (
-            <p className="text-[11px] text-amber-700" title="Diferença entre o orçamento cadastrado no Orçafascio e a planilha do edital (preços de banco atuais, arredondamentos).">
-              Diferença inicial × edital: {formatBRL(totalInicial - totalEdital)}
+            <p className={`text-[11px] font-medium ${totalInicial > totalEdital ? 'text-red-700' : 'text-emerald-700'}`}>
+              {totalInicial > totalEdital
+                ? `${formatBRL(totalInicial - totalEdital)} acima do valor do órgão`
+                : `${formatBRL(totalEdital - totalInicial)} abaixo do valor do órgão`}
             </p>
           )}
         </div>
@@ -382,6 +385,72 @@ export function ProposalCard({
             : 'Não (padrão): a mão de obra fica igual e o Orçafascio usa "Somente Preços" (Acórdão 938/2014 TCU).'}
         </span>
       </label>
+
+      {result?.comparacao_edital && (() => {
+        const c = result.comparacao_edital;
+        const acima = c.itens.filter((i) => i.diferenca > 0);
+        const lista = mostrarIguais ? c.itens : acima;
+        return (
+          <div className={`space-y-2 rounded-md border p-3 text-xs ${c.acima_do_orgao ? 'border-red-300 bg-red-50' : 'border-emerald-300 bg-emerald-50'}`}>
+            <p className={`font-semibold ${c.acima_do_orgao ? 'text-red-900' : 'text-emerald-900'}`}>
+              {c.acima_do_orgao
+                ? `Proposta inicial ${formatBRL(c.diferenca)} ACIMA do valor do órgão (${formatBRL(c.total_inicial)} × ${formatBRL(c.total_edital)}).`
+                : `Proposta inicial dentro do valor do órgão (${formatBRL(c.total_inicial)} × ${formatBRL(c.total_edital)}).`}
+            </p>
+            {c.acima_do_orgao && (
+              <p className="text-red-900">
+                O valor do órgão é o máximo para a contratação. A engenharia ajusta no Orçafascio os itens abaixo
+                (do maior para o menor) e depois clica em <strong>Calcular proposta</strong> de novo para conferir.
+              </p>
+            )}
+            {c.itens.length > 0 && (
+              <>
+                <div className="overflow-x-auto rounded border border-zinc-200 bg-white">
+                  <table className="min-w-full text-[11px]">
+                    <thead className="bg-zinc-50 text-left text-zinc-600">
+                      <tr>
+                        <th className="px-2 py-1 font-medium">Item</th>
+                        <th className="px-2 py-1 font-medium">Descrição</th>
+                        <th className="px-2 py-1 text-right font-medium">Qtd edital</th>
+                        <th className="px-2 py-1 text-right font-medium">Qtd Orçafascio</th>
+                        <th className="px-2 py-1 text-right font-medium">PU órgão</th>
+                        <th className="px-2 py-1 text-right font-medium">PU inicial</th>
+                        <th className="px-2 py-1 text-right font-medium">Diferença</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100">
+                      {lista.map((i) => (
+                        <tr key={i.item_codigo} className={i.diferenca > 0 ? 'bg-red-50/60' : ''}>
+                          <td className="px-2 py-1 font-mono">{i.item_codigo}</td>
+                          <td className="max-w-xs truncate px-2 py-1" title={i.descricao}>
+                            {i.situacao === 'so_no_edital' ? '⚠ não está no Orçafascio — ' : i.situacao === 'so_no_orcafascio' ? '⚠ não está no edital — ' : ''}
+                            {i.descricao}
+                          </td>
+                          <td className={`px-2 py-1 text-right ${i.qtd_edital != null && i.qtd_inicial != null && Math.abs(i.qtd_edital - i.qtd_inicial) > 0.0001 ? 'font-semibold text-red-700' : ''}`}>
+                            {i.qtd_edital?.toLocaleString('pt-BR', { maximumFractionDigits: 4 }) ?? '—'}
+                          </td>
+                          <td className={`px-2 py-1 text-right ${i.qtd_edital != null && i.qtd_inicial != null && Math.abs(i.qtd_edital - i.qtd_inicial) > 0.0001 ? 'font-semibold text-red-700' : ''}`}>
+                            {i.qtd_inicial?.toLocaleString('pt-BR', { maximumFractionDigits: 4 }) ?? '—'}
+                          </td>
+                          <td className="px-2 py-1 text-right">{i.pu_edital != null ? formatBRL(i.pu_edital) : '—'}</td>
+                          <td className="px-2 py-1 text-right">{i.pu_inicial != null ? formatBRL(i.pu_inicial) : '—'}</td>
+                          <td className={`px-2 py-1 text-right font-semibold ${i.diferenca > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                            {i.diferenca > 0 ? '+' : ''}{formatBRL(i.diferenca)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <label className="flex items-center gap-1 text-zinc-700">
+                  <input type="checkbox" checked={mostrarIguais} onChange={(e) => setMostrarIguais(e.target.checked)} />
+                  Mostrar também os itens abaixo do órgão ({c.itens.length - acima.length})
+                </label>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {podeEditar && bdiEdital != null && (
         <div className="space-y-2 rounded-md border border-zinc-300 bg-white p-3 text-xs">

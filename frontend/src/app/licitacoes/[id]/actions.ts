@@ -1018,6 +1018,29 @@ export interface PropostaResult extends Partial<ResultadoCalculo> {
   alertas: string[];
   requer_aceite_mo_estimada?: boolean;
   itens_mo_estimada?: number;
+  /** Proposta inicial (Orçafascio) × valor do órgão (planilha do edital). */
+  comparacao_edital?: ComparacaoEdital;
+}
+
+export interface DiferencaItemEdital {
+  item_codigo: string;
+  descricao: string;
+  qtd_edital: number | null;
+  qtd_inicial: number | null;
+  pu_edital: number | null;
+  pu_inicial: number | null;
+  total_edital: number;
+  total_inicial: number;
+  diferenca: number;
+  situacao: 'acima' | 'abaixo' | 'so_no_edital' | 'so_no_orcafascio';
+}
+
+export interface ComparacaoEdital {
+  total_edital: number;
+  total_inicial: number;
+  diferenca: number;
+  acima_do_orgao: boolean;
+  itens: DiferencaItemEdital[];
 }
 
 // Credencial Orçafascio "web" disponível para o usuário + chamada à Edge
@@ -1113,6 +1136,7 @@ export async function calcularProposta(
       : [],
     requer_aceite_mo_estimada: false,
     itens_mo_estimada: 0,
+    comparacao_edital: (j.comparacao_edital as ComparacaoEdital | undefined) ?? undefined,
   };
 }
 

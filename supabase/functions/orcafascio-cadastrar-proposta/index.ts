@@ -48,6 +48,7 @@ import {
 } from '../_shared/orcafascio-web-v2023.ts';
 import {
   calcularSobreInicial,
+  compararComEdital,
   descontoParaValor,
   lerOrcamentoInicial,
 } from '../_shared/proposta-sobre-inicial.ts';
@@ -178,6 +179,16 @@ Deno.serve(async (req: Request) => {
       return errorResponse(422, 'O orçamento base (proposta inicial) está vazio no Orçafascio. Cadastre o orçamento de novo.');
     }
 
+    // Proposta inicial × valor do órgão (planilha do edital). Não bloqueia:
+    // mostra o que está acima para a engenharia ajustar no Orçafascio.
+    const { data: itensEdital, error: edErr } = await admin
+      .from('composicoes_extraidas')
+      .select('item_codigo, descricao, quantidade, preco_unitario_com_bdi, preco_total')
+      .eq('licitacao_id', licitacaoId)
+      .eq('tipo_linha', 'servico');
+    if (edErr) throw edErr;
+    const comparacao = compararComEdital(inicial, itensEdital ?? []);
+
     // Valor que se quer atingir (ex.: lance final): vira o percentual exato.
     const valorDesejado = body.valor_alvo != null ? Math.round(Number(body.valor_alvo) * 100) / 100 : null;
     let pct = desconto;
@@ -206,6 +217,7 @@ Deno.serve(async (req: Request) => {
         mo_com_bdi: calculo.mo_com_bdi,
         descontavel_com_bdi: calculo.descontavel_com_bdi,
         itens: calculo.itens,
+        comparacao_edital: comparacao,
         trace_id: traceId,
       });
     }
@@ -260,6 +272,7 @@ Deno.serve(async (req: Request) => {
         base_calculo: 'proposta_inicial_orcafascio', itens: calculo.itens.length, trace_id: traceId,
         desconto_linear: descontoLinear, desconto_aplicado_pct: pct, valor_desejado: valorDesejado,
         total_inicial: calculo.total_inicial, mo_com_bdi: calculo.mo_com_bdi,
+        total_edital_orgao: comparacao.total_edital, inicial_acima_do_orgao: comparacao.acima_do_orgao,
       },
     }).select('id').single();
     if (propErr) throw propErr;
@@ -349,9 +362,17 @@ Deno.serve(async (req: Request) => {
       desconto_efetivo_global_pct: calculo.total_inicial > 0
         ? Math.round(((calculo.total_inicial - valorReal) / calculo.total_inicial) * 10000) / 100 : 0,
       desconto_linear: descontoLinear,
-      warnings: Math.abs(valorReal - calculo.total_proposta) > 0.01 && metodo === 'calculado' && valorDesejado == null
-        ? [`Prévia do OrçaPav: ${calculo.total_proposta.toFixed(2)}; o Orçafascio fechou em ${valorReal.toFixed(2)} (arredondamento insumo a insumo). Vale o do Orçafascio.`]
-        : [],
+      warnings: [
+        ...(comparacao.acima_do_orgao
+          ? [`A proposta inicial está R$ ${comparacao.diferenca.toFixed(2)} acima do valor do órgão (R$ ${comparacao.total_edital.toFixed(2)}). Confira os itens marcados.`]
+          : []),
+        ...(valorReal > comparacao.total_edital + 0.005
+          ? [`A proposta (R$ ${valorReal.toFixed(2)}) ficou acima do valor do órgão (R$ ${comparacao.total_edital.toFixed(2)}).`]
+          : []),
+        ...(Math.abs(valorReal - calculo.total_proposta) > 0.01 && metodo === 'calculado' && valorDesejado == null
+          ? [`Prévia do OrçaPav: ${calculo.total_proposta.toFixed(2)}; o Orçafascio fechou em ${valorReal.toFixed(2)} (arredondamento insumo a insumo). Vale o do Orçafascio.`]
+          : []),
+      ],
       trace_id: traceId,
       proximo_passo: 'Abra o link e confira o total. Depois peça a aprovação a outro usuário (admin ou aprovador).',
     });

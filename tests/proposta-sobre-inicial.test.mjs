@@ -55,3 +55,18 @@ test('Batalha: prévia bate com o Orçafascio a menos de R$ 5', () => {
   const ilum = r.itens.find((i) => i.item_codigo === '3.5.1');
   assert.equal(ilum.pu_proposta_sem_bdi, 20175.01);
 });
+
+test('Batalha: aponta item a item onde a proposta inicial passa do valor do órgão', async () => {
+  const { compararComEdital } = await import('../supabase/functions/_shared/proposta-sobre-inicial.ts');
+  const bat = lerOrcamentoInicial(JSON.parse(fs.readFileSync(new URL('./fixtures/orcamento-inicial-batalha.json', import.meta.url), 'utf8')));
+  const edital = JSON.parse(fs.readFileSync(new URL('./fixtures/edital-batalha.json', import.meta.url), 'utf8'));
+  const c = compararComEdital(bat, edital);
+  assert.equal(c.total_edital, 478100);
+  assert.equal(c.diferenca, 533.93);
+  assert.equal(c.acima_do_orgao, true);
+  assert.equal(c.itens[0].item_codigo, '3.1.3'); // Locação da obra: 9,57 × 8,99
+  assert.equal(c.itens[0].diferenca, 473.85);
+  assert.equal(c.itens[0].situacao, 'acima');
+  const soma = Math.round(c.itens.reduce((s, i) => s + i.diferenca, 0) * 100) / 100;
+  assert.equal(soma, 533.93);
+});

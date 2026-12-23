@@ -172,3 +172,97 @@ export function descontoParaValor(inicial: OrcamentoInicial, valorAlvo: number, 
   const p = ((inicial.total_com_bdi - valorAlvo) / descontavel) * 100;
   return p > 0 && p < 100 ? p : null;
 }
+
+// -----------------------------------------------------------------------------
+// Proposta inicial × valor do órgão (planilha do edital)
+// -----------------------------------------------------------------------------
+// O valor do órgão é o máximo estimado para a contratação: a proposta inicial
+// não pode passar dele. Não bloqueia nada; mostra item a item o que está acima
+// (ou diferente) para a engenharia ajustar no Orçafascio antes de seguir.
+
+export interface ItemEdital {
+  item_codigo: string | null;
+  descricao?: string | null;
+  quantidade?: number | string | null;
+  preco_unitario_com_bdi?: number | string | null;
+  preco_total?: number | string | null;
+}
+
+export interface DiferencaItem {
+  item_codigo: string;
+  descricao: string;
+  qtd_edital: number | null;
+  qtd_inicial: number | null;
+  pu_edital: number | null;
+  pu_inicial: number | null;
+  total_edital: number;
+  total_inicial: number;
+  /** inicial − edital (positivo = acima do órgão) */
+  diferenca: number;
+  situacao: 'acima' | 'abaixo' | 'so_no_edital' | 'so_no_orcafascio';
+}
+
+export interface ComparacaoEdital {
+  total_edital: number;
+  total_inicial: number;
+  diferenca: number;
+  acima_do_orgao: boolean;
+  /** só os itens com diferença de 1 centavo ou mais, maiores primeiro */
+  itens: DiferencaItem[];
+}
+
+const chaveItem = (c: string | null | undefined) => String(c ?? '').trim().replace(/\.+$/, '');
+
+export function compararComEdital(inicial: OrcamentoInicial, edital: ItemEdital[]): ComparacaoEdital {
+  const porItem = new Map<string, ItemEdital>();
+  for (const e of edital) if (chaveItem(e.item_codigo)) porItem.set(chaveItem(e.item_codigo), e);
+  const vistos = new Set<string>();
+  const itens: DiferencaItem[] = [];
+  for (const i of inicial.itens) {
+    const k = chaveItem(i.item_codigo);
+    const e = porItem.get(k);
+    vistos.add(k);
+    const totalEd = e ? round2(num(e.preco_total)) : 0;
+    const dif = round2(i.total_com_bdi - totalEd);
+    if (Math.abs(dif) < 0.01) continue;
+    itens.push({
+      item_codigo: i.item_codigo,
+      descricao: i.descricao || String(e?.descricao ?? ''),
+      qtd_edital: e ? num(e.quantidade) : null,
+      qtd_inicial: i.quantidade,
+      pu_edital: e ? num(e.preco_unitario_com_bdi) : null,
+      pu_inicial: i.preco_com_bdi,
+      total_edital: totalEd,
+      total_inicial: i.total_com_bdi,
+      diferenca: dif,
+      situacao: !e ? 'so_no_orcafascio' : dif > 0 ? 'acima' : 'abaixo',
+    });
+  }
+  for (const [k, e] of porItem) {
+    if (vistos.has(k)) continue;
+    const totalEd = round2(num(e.preco_total));
+    if (Math.abs(totalEd) < 0.01) continue;
+    itens.push({
+      item_codigo: k,
+      descricao: String(e.descricao ?? ''),
+      qtd_edital: num(e.quantidade),
+      qtd_inicial: null,
+      pu_edital: num(e.preco_unitario_com_bdi),
+      pu_inicial: null,
+      total_edital: totalEd,
+      total_inicial: 0,
+      diferenca: -totalEd,
+      situacao: 'so_no_edital',
+    });
+  }
+  itens.sort((a, b) => b.diferenca - a.diferenca);
+  const totalEdital = round2(edital.reduce((s, e) => s + num(e.preco_total), 0));
+  const dif = round2(inicial.total_com_bdi - totalEdital);
+  return {
+    total_edital: totalEdital,
+    total_inicial: inicial.total_com_bdi,
+    diferenca: dif,
+    acima_do_orgao: dif > 0.005,
+    itens,
+  };
+}
