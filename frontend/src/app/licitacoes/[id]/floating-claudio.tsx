@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, useTransition } from 'react';
 import { analisarLicitacao, ignorarDiagnostico, marcarResolvido } from '@/lib/agente/actions';
 import {
   ajustarInicialAoOrgao,
+  completarOrcamentoOrcafascio,
   definirDataBase,
   executarAutoFix,
   forcarTotalOrcamentoBase,
@@ -176,13 +177,13 @@ export function FloatingClaudio({ licitacaoId }: Props) {
         // rodava com qualquer aviso e devolvia mensagem que não ajudava.
         const CORRIGIVEIS_PELA_IA = new Set(['codes_descontinuados', 'codes_adaptados_nao_reclassificados']);
 
-        // Proposta inicial acima do valor do órgão: o agente ajusta sozinho
-        // (uma vez por sessão do navegador para esta licitação).
-        const chaveTeto = `orcapav_teto_orgao_${licitacaoId}`;
-        const diagTeto = diags.find((d) => d.tipo === 'inicial_acima_do_orgao');
-        if (diagTeto && typeof window !== 'undefined' && !sessionStorage.getItem(chaveTeto)) {
-          sessionStorage.setItem(chaveTeto, '1');
-          setTimeout(() => window.dispatchEvent(new CustomEvent('orcapav:ajustar-orgao')), 500);
+        // O que o agente resolve sozinho no Orçafascio (uma vez por sessão do
+        // navegador para esta licitação): itens que faltam e inicial acima do órgão.
+        const chaveAgente = `orcapav_agente_resolve_${licitacaoId}`;
+        const resolviveis = diags.some((d) => d.tipo === 'inicial_acima_do_orgao' || d.tipo === 'itens_faltando_orcafascio');
+        if (resolviveis && typeof window !== 'undefined' && !sessionStorage.getItem(chaveAgente)) {
+          sessionStorage.setItem(chaveAgente, '1');
+          setTimeout(() => window.dispatchEvent(new CustomEvent('orcapav:agente-resolver')), 500);
         }
         if (!jaRodou && diags.some((d) => CORRIGIVEIS_PELA_IA.has(d.tipo))) {
           if (typeof window !== 'undefined') sessionStorage.setItem(sessionKey, '1');
@@ -235,28 +236,49 @@ export function FloatingClaudio({ licitacaoId }: Props) {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [historico, chatPensando]);
 
-  // O agente traz a proposta inicial para dentro do valor do órgão e atualiza
-  // a calculadora da readequada (evento ouvido pelo quadro da proposta).
-  function ajustarAoOrgao() {
-    setErro(null);
-    setSucesso('Ajustando a proposta inicial no Orçafascio para o valor do órgão…');
-    startTransition(async () => {
-      const r = await ajustarInicialAoOrgao(licitacaoId);
-      if (r.error) {
-        setSucesso(null);
-        setErro(`Não consegui ajustar a proposta inicial: ${r.error}`);
-      } else {
-        setSucesso(r.mensagem ?? 'Proposta inicial ajustada.');
-        window.dispatchEvent(new CustomEvent('orcapav:reconferir-inicial'));
-      }
+  // O agente resolve no Orçafascio o que dá para resolver sozinho, em ordem:
+  // 1) inclui os itens do edital que faltam; 2) traz a proposta inicial para
+  // dentro do valor do órgão; 3) atualiza a calculadora da readequada.
+  // Devolve as frases do que fez, em português simples.
+  async function resolverNoOrcafascio(diags: Diagnostico[]): Promise<string[]> {
+    const feito: string[] = [];
+    let atuais = diags;
+    if (atuais.some((d) => d.tipo === 'itens_faltando_orcafascio')) {
+      setSucesso('Incluindo no Orçafascio os itens do edital que faltam…');
+      const r = await completarOrcamentoOrcafascio(licitacaoId);
+      feito.push(r.error ? `Não consegui incluir os itens que faltam: ${r.error}` : (r.mensagem ?? 'Itens incluídos.'));
       const ar = await analisarLicitacao(licitacaoId);
-      if (ar.diagnosticos) setDiagnosticos(ar.diagnosticos as Diagnostico[]);
+      if (ar.diagnosticos) { atuais = ar.diagnosticos as Diagnostico[]; setDiagnosticos(atuais); }
+    }
+    if (atuais.some((d) => d.tipo === 'inicial_acima_do_orgao')) {
+      setSucesso('Ajustando a proposta inicial no Orçafascio para o valor do órgão…');
+      const r = await ajustarInicialAoOrgao(licitacaoId);
+      feito.push(r.error ? `Não consegui ajustar a proposta inicial: ${r.error}` : (r.mensagem ?? 'Proposta inicial ajustada.'));
+      const ar = await analisarLicitacao(licitacaoId);
+      if (ar.diagnosticos) { atuais = ar.diagnosticos as Diagnostico[]; setDiagnosticos(atuais); }
+    }
+    if (feito.length > 0) window.dispatchEvent(new CustomEvent('orcapav:reconferir-inicial'));
+    return feito;
+  }
+
+  function agenteResolver() {
+    setErro(null);
+    startTransition(async () => {
+      const feito = await resolverNoOrcafascio(diagnosticos);
+      setSucesso(feito.length > 0 ? feito.join(' ') : null);
+      if (feito.length > 0) {
+        setHistorico((prev) => [...prev, { role: 'assistant', content: feito.join('\n\n'), timestamp: new Date().toISOString() }]);
+      }
     });
   }
   useEffect(() => {
-    const h = () => ajustarAoOrgao();
+    const h = () => agenteResolver();
+    window.addEventListener('orcapav:agente-resolver', h);
     window.addEventListener('orcapav:ajustar-orgao', h);
-    return () => window.removeEventListener('orcapav:ajustar-orgao', h);
+    return () => {
+      window.removeEventListener('orcapav:agente-resolver', h);
+      window.removeEventListener('orcapav:ajustar-orgao', h);
+    };
   });
 
   function recarregar() {
@@ -285,109 +307,59 @@ export function FloatingClaudio({ licitacaoId }: Props) {
     });
   }
 
-  // AUTO-CORREÇÃO TOTAL — pipeline em 2 fases:
-  //   FASE 1: dispara o agente IA (Claude com tool use, ou Gemini Flash de fallback)
-  //           pra resolver o que precisa de inteligência (mapeamento de codes
-  //           descontinuados, reclassificação de adaptados).
-  //   FASE 2: itera nos diagnósticos REMANESCENTES e aplica auto-fixes
-  //           DETERMINÍSTICOS (forçar total, reclassificar, etc) sem mais
-  //           perguntar — o usuário já confirmou no início.
-  //
-  // Esse loop existe porque o agente IA da fase 1 só conhece tools de
-  // mapeamento; as ações determinísticas (forçar valor, reclassificar)
-  // precisam ser disparadas explicitamente. Antes o orçamentista tinha
-  // que clicar botão por botão depois da IA — agora um clique só faz tudo.
+  // "Resolver tudo": o agente faz o que sabe fazer e responde em português
+  // simples o que fez e o que ainda falta (e por quê). A IA só entra quando há
+  // algo que ela sabe corrigir (troca de códigos antigos).
   function handleAutoCorrigirTudo() {
-    if (!confirm(
-      'OrçaPav AI vai analisar TODOS os erros desta licitação e aplicar TODAS as correções ' +
-      'automáticas disponíveis (mapeamentos + reclassificação + forçar total). ' +
-      'Pode levar 30-60 segundos. Continuar?'
-    )) return;
     setErro(null);
     setSucesso(null);
     setAba('chat');
     setChatPensando(true);
     setHistorico((prev) => [
       ...prev,
-      { role: 'user', content: '🤖 Auto-corrigir TUDO (modo turbo: IA + ações determinísticas)', timestamp: new Date().toISOString() },
+      { role: 'user', content: 'Resolver tudo', timestamp: new Date().toISOString() },
     ]);
     startTransition(async () => {
-      const relatorio: string[] = [];
-      let totalAcoes = 0;
+      const feito: string[] = [];
       try {
-        // ============= FASE 1: agente IA (mapeamento + reclassificação) =============
-        const r = await autoCorrigirComIA(licitacaoId);
-        if (r.error) {
-          relatorio.push(`⚠ Fase IA falhou: ${r.error}`);
-        } else if (r.resposta) {
-          relatorio.push(`**Fase 1 (IA):**\n${r.resposta}`);
-          if (r.acoes_executadas) totalAcoes += r.acoes_executadas.length;
-        }
+        let atuais = diagnosticos;
+        const ar0 = await analisarLicitacao(licitacaoId);
+        if (ar0.diagnosticos) { atuais = ar0.diagnosticos as Diagnostico[]; setDiagnosticos(atuais); }
 
-        // Recarrega diagnósticos pra ver o que sobrou depois da fase 1
-        let diagsRestantes: Diagnostico[] = [];
-        try {
+        // Troca de códigos antigos (precisa de IA para achar o equivalente)
+        const CORRIGIVEIS_PELA_IA = new Set(['codes_descontinuados', 'codes_adaptados_nao_reclassificados']);
+        if (atuais.some((d) => CORRIGIVEIS_PELA_IA.has(d.tipo))) {
+          const r = await autoCorrigirComIA(licitacaoId);
+          if (r.error) feito.push(`Não consegui trocar os códigos antigos: ${r.error}`);
+          else if (r.acoes_executadas && r.acoes_executadas.length > 0) {
+            feito.push(`Troquei ${r.acoes_executadas.length} código(s) antigo(s) pelo equivalente atual.`);
+          }
+          for (const d of atuais.filter((x) => AUTO_FIX_DISPONIVEL[x.tipo])) {
+            const rr = await executarAutoFix(licitacaoId, d.tipo);
+            if (!rr.error && rr.mensagem) feito.push(rr.mensagem);
+          }
           const ar = await analisarLicitacao(licitacaoId);
-          if (ar.diagnosticos) {
-            diagsRestantes = ar.diagnosticos as Diagnostico[];
-            setDiagnosticos(diagsRestantes);
-          }
-        } catch {}
-
-        // ============= FASE 2: ações determinísticas sem confirmação =============
-        // tipos auto-aplicáveis (sem precisar de input do usuário):
-        //   - forcar_total_inline   → forcarTotalOrcamentoBase(valor_alvo)
-        //   - codes_adaptados_nao_reclassificados → executarAutoFix(tipo)
-        //   - aplicar_mapeamentos_pendentes       → executarAutoFix(tipo)
-        // Skip: mapping_inline / definir_data_base_inline (precisam input)
-        const fase2: string[] = [];
-        for (const d of diagsRestantes) {
-          const tipoAcao = d.acao_acionavel?.tipo;
-          try {
-            if (tipoAcao === 'forcar_total_inline') {
-              const valorAlvo = Number(d.acao_acionavel?.params?.valor_alvo);
-              if (Number.isFinite(valorAlvo) && valorAlvo > 0) {
-                const rr = await forcarTotalOrcamentoBase(licitacaoId, valorAlvo);
-                if (rr.error) {
-                  fase2.push(`✗ Forçar total falhou: ${rr.error}`);
-                } else {
-                  fase2.push(`✓ Total forçado pra R$ ${valorAlvo.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`);
-                  totalAcoes++;
-                }
-              }
-            } else if (AUTO_FIX_DISPONIVEL[d.tipo]) {
-              const rr = await executarAutoFix(licitacaoId, d.tipo);
-              if (rr.error) {
-                fase2.push(`✗ ${d.tipo}: ${rr.error}`);
-              } else {
-                fase2.push(`✓ ${d.tipo}: ${rr.mensagem ?? `${rr.mudancas ?? 0} mudança(s)`}`);
-                totalAcoes++;
-              }
-            }
-            // Outros tipos (mapping_inline, definir_data_base_inline,
-            // composicoes_vazias sem ação) ficam pendentes pro usuário.
-          } catch (e) {
-            fase2.push(`✗ ${d.tipo}: ${e instanceof Error ? e.message : String(e)}`);
-          }
-        }
-        if (fase2.length > 0) {
-          relatorio.push(`**Fase 2 (ações determinísticas):**\n${fase2.join('\n')}`);
+          if (ar.diagnosticos) { atuais = ar.diagnosticos as Diagnostico[]; setDiagnosticos(atuais); }
         }
 
-        // Recarrega diagnósticos final pra refletir tudo que mudou
-        try {
-          const ar2 = await analisarLicitacao(licitacaoId);
-          if (ar2.diagnosticos) setDiagnosticos(ar2.diagnosticos as Diagnostico[]);
-        } catch {}
+        // O que se resolve direto no Orçafascio
+        feito.push(...await resolverNoOrcafascio(atuais));
 
-        const respostaFinal = relatorio.length > 0
-          ? `${relatorio.join('\n\n')}\n\n_Total: ${totalAcoes} ação(ões) executada(s) automaticamente._`
-          : `Nenhuma correção aplicável encontrada (${totalAcoes} ações tentadas).`;
+        const ar2 = await analisarLicitacao(licitacaoId);
+        const restantes = ((ar2.diagnosticos ?? []) as Diagnostico[])
+          .filter((d) => d.severidade === 'erro' || d.severidade === 'aviso');
+        if (ar2.diagnosticos) setDiagnosticos(ar2.diagnosticos as Diagnostico[]);
+        const ok = ((ar2.diagnosticos ?? []) as Diagnostico[]).find((d) => d.tipo === 'inicial_dentro_do_orgao');
 
-        setHistorico((prev) => [
-          ...prev,
-          { role: 'assistant', content: respostaFinal, timestamp: new Date().toISOString() },
-        ]);
+        const linhas: string[] = [];
+        linhas.push(feito.length > 0 ? `**O que eu fiz:**\n${feito.map((f) => `• ${f}`).join('\n')}` : '**Não havia nada que eu pudesse corrigir sozinho.**');
+        if (restantes.length > 0) {
+          linhas.push(`**O que ainda falta:**\n${restantes.map((d) => `• ${d.titulo}${d.sugestao ? ` — ${d.sugestao}` : ''}`).join('\n')}`);
+        } else if (ok) {
+          linhas.push(`**Tudo certo:** ${ok.titulo}. Pode seguir para a proposta readequada.`);
+        }
+        setSucesso(null);
+        setHistorico((prev) => [...prev, { role: 'assistant', content: linhas.join('\n\n'), timestamp: new Date().toISOString() }]);
       } catch (e) {
         setErro(e instanceof Error ? e.message : String(e));
       } finally {
@@ -668,9 +640,9 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <p className="text-sm font-bold">🤖 IA corrige TUDO automaticamente</p>
+                      <p className="text-sm font-bold">🤖 Resolver tudo</p>
                       <p className="mt-0.5 text-[11px] text-white/80">
-                        Mapeamento + reclassificação + forçar total + outros auto-fixes — em sequência, sem perguntar
+                        Eu corrijo o que dá no Orçafascio e digo, em português, o que fiz e o que ainda falta
                       </p>
                     </div>
                     <span className="text-2xl">→</span>
@@ -716,9 +688,9 @@ export function FloatingClaudio({ licitacaoId }: Props) {
                             {formAberto[d.id] ? '✕ Fechar' : d.acao_acionavel.label}
                           </button>
                         )}
-                        {d.acao_acionavel?.tipo === 'ajustar_inicial_orgao' && (
-                          <button onClick={ajustarAoOrgao} disabled={isPending} className="ds-btn ds-btn-p ds-btn-sm">
-                            {isPending ? 'Ajustando…' : d.acao_acionavel.label}
+                        {(d.acao_acionavel?.tipo === 'ajustar_inicial_orgao' || d.acao_acionavel?.tipo === 'completar_orcamento') && (
+                          <button onClick={agenteResolver} disabled={isPending} className="ds-btn ds-btn-p ds-btn-sm">
+                            {isPending ? 'Resolvendo…' : d.acao_acionavel.label}
                           </button>
                         )}
                         {d.acao_acionavel?.tipo === 'reconferir_inicial' && (
