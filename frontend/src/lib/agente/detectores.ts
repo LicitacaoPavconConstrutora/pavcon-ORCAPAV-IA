@@ -124,15 +124,13 @@ function detectarCodesLegacy(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'codes_descontinuados',
     severidade: 'erro',
-    titulo: `${ctx.codesPendentes.length} código(s) descontinuado(s) sem mapeamento`,
-    mensagem: `Banco(s): ${breakdown}. Esses itens ficarão com R$ 0,00 no orçamento.`,
-    sugestao:
-      'Mapeie cada code pra equivalente moderno em /dashboard/code-mappings. ' +
-      'Próximos editais usam a substituição automaticamente.',
+    titulo: `${ctx.codesPendentes.length} código(s) do edital que não existem mais na tabela de preços`,
+    mensagem: `Tabelas: ${breakdown}. Sem troca, esses itens podem entrar com preço zero.`,
+    sugestao: 'Vou trocar cada um pelo código atual equivalente. Os próximos editais já usam a troca.',
     acao_acionavel: {
       tipo: 'mapping_inline',
       params: { codes: ctx.codesPendentes.slice(0, 20) },
-      label: '🔁 Mapear codes agora',
+      label: '🔁 Trocar os códigos agora',
     },
     contexto: { codes: ctx.codesPendentes.slice(0, 10) },
   }];
@@ -147,13 +145,11 @@ function detectarComposicoesVazias(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'composicoes_vazias',
     severidade: 'aviso',
-    titulo: `${ctx.composicoesVazias.length} composição(ões) própria(s) sem detalhamento`,
+    titulo: `${ctx.composicoesVazias.length} composição(ões) do órgão sem a lista de insumos`,
     mensagem:
-      'Essas composições foram criadas no MyBase mas sem sub-itens — o JSON do edital não trouxe a planilha auxiliar. ' +
-      'Preço final será R$ 0,00 até preencher manualmente.',
-    sugestao:
-      'Abra cada composição no Orçafascio e cole os insumos da planilha anexa do órgão. ' +
-      'Ou re-extraia o JSON pedindo pro LLM incluir os anexos.',
+      'O edital não trouxe o detalhamento dessas composições. Elas entram no Orçafascio com o preço do edital, ' +
+      'como um item fechado.',
+    sugestao: 'Se o detalhamento estiver em outro anexo do edital, envie o anexo e eu leio de novo.',
     contexto: {
       composicoes: ctx.composicoesVazias.slice(0, 10).map((c) => ({
         codigo: c.codigo,
@@ -173,18 +169,15 @@ function detectarDataBaseGenerica(ctx: ContextoAnalise): Diagnostico[] {
     return [{
       tipo: 'data_base_ausente',
       severidade: 'erro',
-      titulo: 'data_base_descricao ausente no cabecalho',
+      titulo: 'Não achei o mês de referência dos preços no edital',
       mensagem:
-        'Sem data-base, o agente usa o mês passado como fallback. ' +
-        'Codes do edital podem cair em versões erradas dos bancos e zerar preço. ' +
-        'Causa comum de "código descontinuado" mesmo pra codes válidos.',
-      sugestao:
-        'Defina a data-base inline aqui (ex: "04/2026" ou "abril/2026"), ' +
-        'ou re-extraia o JSON do PDF pedindo pro LLM incluir a data-base.',
+        'Sem esse mês, uso a tabela de preços do mês passado. Se o edital usou outro mês, ' +
+        'alguns itens podem sair com preço diferente ou zerado.',
+      sugestao: 'Informe o mês da tabela (ex.: "04/2026") e eu refaço com ele.',
       acao_acionavel: {
         tipo: 'definir_data_base_inline',
         params: {},
-        label: '📅 Definir data-base agora',
+        label: '📅 Informar o mês',
       },
     }];
   }
@@ -197,14 +190,14 @@ function detectarDataBaseGenerica(ctx: ContextoAnalise): Diagnostico[] {
     return [{
       tipo: 'data_base_incompleta',
       severidade: 'aviso',
-      titulo: 'data_base_descricao não menciona todos os bancos',
+      titulo: 'O edital não diz o mês de todas as tabelas de preço',
       mensagem:
         `Edital usa ${bases.join('+')} mas a descrição só menciona ${
           bancosMencionados.join('+') || 'nenhum'
         }. ` +
-        'Outros bancos usarão a mesma data — pode dar incompatibilidade com os codes.',
+        'As outras tabelas vão usar o mesmo mês, o que pode mudar alguns preços.',
       sugestao:
-        'Ideal: "SINAPI PI 02/2026, SEINFRA CE 28, ORSE SE 01/2026" (cada banco com sua data e UF).',
+        'Se souber, informe o mês de cada tabela (ex.: "SINAPI PI 02/2026, ORSE SE 01/2026").',
     }];
   }
   return [];
@@ -251,9 +244,9 @@ function detectarCadastroIncompleto(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'cadastro_incompleto',
     severidade: 'aviso',
-    titulo: 'Status fase1_concluida mas sem cadastro_resumo',
-    mensagem: 'O cadastro do orçamento (Passo 2) pode não ter rodado completamente.',
-    sugestao: 'Clique em "🚀 Cadastrar tudo no Orçafascio" pra completar o Passo 2.',
+    titulo: 'O cadastro no Orçafascio não terminou',
+    mensagem: 'O orçamento pode ter ficado incompleto no Orçafascio.',
+    sugestao: 'Clique em "Cadastrar tudo no Orçafascio" para terminar.',
   }];
 }
 
@@ -267,13 +260,9 @@ function detectarOrcamentoGrande(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'orcamento_grande_risco_chunking',
     severidade: 'aviso',
-    titulo: `Orçamento com ${total} serviços — próximo do limite de chunk (300)`,
-    mensagem:
-      'Orçafascio processa batches em transações separadas; quando os items são divididos, ' +
-      'alguns macros do segundo chunk podem ficar órfãos.',
-    sugestao:
-      'Após cadastro, abra o orçamento e confira se todos os macrosserviços estão presentes. ' +
-      'Se faltar algum, use "Refazer cadastramento" na seção "Voltar etapa".',
+    titulo: `Orçamento grande (${total} serviços)`,
+    mensagem: 'O Orçafascio recebe orçamentos grandes em partes, e às vezes alguma etapa não entra.',
+    sugestao: 'Depois do cadastro eu confiro item por item e aviso se faltar alguma coisa.',
   }];
 }
 
@@ -289,12 +278,9 @@ function detectarPropriaSemCodigo(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'propria_sem_codigo',
     severidade: 'info',
-    titulo: `${semCode.length} composição(ões) própria(s) sem código do órgão`,
-    mensagem:
-      'Essas composições vão receber código gerado pelo sistema (COMPOSIC_<item>). ' +
-      'Pode dificultar a auditoria contra a planilha original.',
-    sugestao:
-      'Se o edital tinha código próprio (ex: "ADM LOCAL", "COMP 09"), edite o JSON na revisão e preencha o campo "codigo".',
+    titulo: `${semCode.length} composição(ões) do órgão sem código`,
+    mensagem: 'Vou dar um código com o número do item para elas no Orçafascio.',
+    sugestao: 'Se o edital tiver um código para elas (ex.: "COMP 09"), informe na revisão da extração.',
     contexto: { exemplos: semCode.slice(0, 5).map((s) => s.item_codigo) },
   }];
 }
@@ -319,13 +305,11 @@ function detectarReclassificados(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'codes_adaptados_nao_reclassificados',
     severidade: 'erro',
-    titulo: `${suspeitos.length} código(s) adaptado(s) marcado(s) como SINAPI/ORSE`,
+    titulo: `${suspeitos.length} item(ns) adaptado(s) pelo órgão marcados como tabela pública`,
     mensagem:
-      'Esses items têm sufixo "-ADAP", "-A", "adaptado" ou texto literal "COMPOSIÇÃO XX" — ' +
-      'são adaptações do órgão, não codes reais do banco público. Vão zerar no orçamento.',
-    sugestao:
-      'A normalização nova converte esses items pra PROPRIA automaticamente — ' +
-      'volte pra revisão do JSON ("Voltar etapa") e re-importe pra aplicar o fix.',
+      'São composições que o órgão adaptou (ex.: "-ADAP", "COMPOSIÇÃO 05"). Não existem na tabela pública ' +
+      'e ficariam com preço zero.',
+    sugestao: 'Vou cadastrá-las como composições do órgão, com o preço do edital.',
     contexto: {
       exemplos: suspeitos.slice(0, 5).map((s) => ({
         item: s.item_codigo,
@@ -346,13 +330,9 @@ function detectarServicosSemFonte(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'servicos_sem_fonte',
     severidade: 'erro',
-    titulo: `${semFonte.length} serviço(s) sem fonte/código`,
-    mensagem:
-      'Esses serviços não têm referência de banco — provavelmente são itens agregadores ' +
-      'que tinham detalhamento em planilha anexa que o LLM não capturou.',
-    sugestao:
-      'Re-extraia o JSON pedindo pro LLM incluir planilhas anexas. ' +
-      'Ou edite manualmente o JSON na revisão e adicione a fonte+código apropriados.',
+    titulo: `${semFonte.length} serviço(s) sem tabela de preço nem código`,
+    mensagem: 'O edital não diz de onde vem o preço desses serviços.',
+    sugestao: 'Vou cadastrá-los com o preço do edital, como item fechado. Se houver anexo com o detalhamento, envie que eu leio.',
     contexto: {
       exemplos: semFonte.slice(0, 5).map((s) => ({
         item: s.item_codigo,
@@ -395,19 +375,14 @@ function detectarOrcamentoAbaixoDoEdital(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'orcamento_abaixo_do_edital_manual',
     severidade: 'aviso',
-    titulo: `Total deve ser ${moeda(totalExtraido)} — forçar no Orçafascio`,
+    titulo: `O total no Orçafascio deveria ser ${moeda(totalExtraido)}`,
     mensagem:
-      `${ctx.composicoesVazias?.length ?? 0} composição(ões) em branco contribuem R$ 0,00 ` +
-      `— total do Orçafascio fica abaixo do edital. Forçar Total automático usa a API ` +
-      `ajustarValor do Orçafascio, que JÁ CORROMPEU orçamentos reais antes (bug deles, sem ` +
-      `correção conhecida) — reativado a pedido do cliente, ciente do risco.`,
-    sugestao:
-      `Se preferir evitar o risco, ajuste manualmente: abre o orçamento no Orçafascio, ` +
-      `"Editar → Ajustar valor", cola ${moeda(totalExtraido)} e confirma.`,
+      `${ctx.composicoesVazias?.length ?? 0} composição(ões) estão sem preço, então o total ficou abaixo do edital.`,
+    sugestao: `Posso ajustar o total do Orçafascio para ${moeda(totalExtraido)}.`,
     acao_acionavel: {
       tipo: 'forcar_total_inline',
       params: { valor_alvo: totalExtraido },
-      label: '⚠️ Forçar total agora',
+      label: 'Ajustar o total',
     },
     contexto: { total_extraido: totalExtraido },
   }];
@@ -426,11 +401,9 @@ function detectarDivergenciasConferencia(ctx: ContextoAnalise): Diagnostico[] {
     return [{
       tipo: 'conferencia_falhou',
       severidade: 'aviso',
-      titulo: 'Conferência automática não rodou',
-      mensagem:
-        `A auditoria que compara os itens extraídos contra o PDF falhou: ${conferencia.erro}. ` +
-        `Isso não invalida a extração, mas ela ficou SEM checagem de itens inventados/fora de ordem.`,
-      sugestao: 'Confira a planilha manualmente contra o PDF antes de cadastrar, ou re-extraia.',
+      titulo: 'Não consegui conferir a planilha com o PDF',
+      mensagem: 'A leitura da planilha está feita, mas a segunda conferência contra o PDF não rodou.',
+      sugestao: 'Vou tentar conferir de novo na próxima análise.',
     }];
   }
   const divergencias = conferencia?.divergencias ?? [];
@@ -445,19 +418,16 @@ function detectarDivergenciasConferencia(ctx: ContextoAnalise): Diagnostico[] {
   const severidade: Severidade = graves.length > 0 ? 'erro' : 'aviso';
 
   const porTipo = new Map<string, number>();
-  for (const d of divergencias) porTipo.set(d.tipo, (porTipo.get(d.tipo) ?? 0) + 1);
+  for (const d of relevantes) porTipo.set(d.tipo, (porTipo.get(d.tipo) ?? 0) + 1);
   const breakdown = Array.from(porTipo.entries()).map(([t, n]) => `${t} (${n})`).join(', ');
 
   return [{
     tipo: 'divergencias_conferencia',
     severidade,
-    titulo: `${divergencias.length} divergência(s) na conferência automática`,
+    titulo: `${relevantes.length} item(ns) da planilha não batem com o PDF`,
     mensagem:
-      `A auditoria automática (2ª passada, independente da extração) encontrou: ${breakdown}. ` +
-      `Itens "invencao" ou "item_faltando" mudam o valor do orçamento — confira antes de cadastrar.`,
-    sugestao:
-      'Abra a tela de revisão da extração e confira cada item apontado contra o PDF original ' +
-      'antes de aprovar pro cadastro no Orçafascio.',
+      `Na conferência contra o PDF achei: ${breakdown.replace(/invencao/g, 'item que não está no PDF').replace(/item_faltando/g, 'item do PDF que faltou').replace(/valor_divergente/g, 'valor diferente')}.`,
+    sugestao: 'Os itens estão listados abaixo. Confira na revisão da extração antes de cadastrar.',
     contexto: {
       itens_verificados: ctx.conferenciaResultado?.itens_verificados ?? null,
       divergencias: divergencias.slice(0, 15),
@@ -475,9 +445,9 @@ function detectarOrcafascioIlegivel(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'orcafascio_nao_lido',
     severidade: 'aviso',
-    titulo: 'Não consegui ler a proposta inicial no Orçafascio',
+    titulo: 'Não consegui abrir a proposta inicial no Orçafascio',
     mensagem: ctx.orcafascioErro,
-    sugestao: 'Confira se o orçamento base ainda existe no Orçafascio e clique em "Conferir de novo".',
+    sugestao: 'Vou tentar de novo. Se o orçamento foi apagado no Orçafascio, cadastre de novo.',
     acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
   }];
 }
@@ -493,23 +463,23 @@ function detectarInicialAcimaDoOrgao(ctx: ContextoAnalise): Diagnostico[] {
       mensagem: 'Pode seguir para a proposta readequada.',
     }];
   }
-  const top = o.itens_acima.slice(0, 8)
-    .map((i) => `${i.item_codigo}: ${i.pu_inicial != null ? brl(i.pu_inicial) : '—'} × órgão ${i.pu_edital != null ? brl(i.pu_edital) : '—'} (+${brl(i.diferenca)})` +
+  const top = o.itens_acima.slice(0, 5)
+    .map((i) => `item ${i.item_codigo} (${i.pu_inicial != null ? brl(i.pu_inicial) : '—'} no Orçafascio, ` +
+      `${i.pu_edital != null ? brl(i.pu_edital) : '—'} no órgão, ${brl(i.diferenca)} a mais)` +
       (i.qtd_edital != null && i.qtd_inicial != null && Math.abs(i.qtd_edital - i.qtd_inicial) > 0.0001
-        ? ` — quantidade ${i.qtd_inicial} × ${i.qtd_edital}` : ''))
+        ? ` — quantidade diferente: ${i.qtd_inicial} × ${i.qtd_edital}` : ''))
     .join('; ');
   return [{
     tipo: 'inicial_acima_do_orgao',
     severidade: 'erro',
-    titulo: `Proposta inicial ${brl(o.diferenca)} acima do valor do órgão`,
+    titulo: `A proposta inicial está ${brl(o.diferenca)} acima do valor do órgão`,
     mensagem:
-      `Orçafascio ${brl(o.total_inicial)} × órgão ${brl(o.total_edital)}. O valor do órgão é o máximo para a ` +
-      `contratação. Itens acima (maiores primeiro): ${top}` +
-      (o.itens_acima.length > 8 ? ` e mais ${o.itens_acima.length - 8}.` : '.'),
+      `No Orçafascio ela soma ${brl(o.total_inicial)}; o órgão aceita no máximo ${brl(o.total_edital)}. ` +
+      `O que mais pesa: ${top}` + (o.itens_acima.length > 5 ? ` e mais ${o.itens_acima.length - 5} itens com centavos.` : '.'),
     sugestao:
-      'A engenharia ajusta esses itens no Orçafascio. Depois clique em "Já ajustei — conferir de novo": ' +
-      'eu leio o Orçafascio outra vez e atualizo a calculadora da readequada.',
-    acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '✅ Já ajustei — conferir de novo' },
+      'Vou ajustar a proposta inicial no Orçafascio para ficar igual ou abaixo do valor do órgão, ' +
+      'sem mexer na mão de obra. Depois atualizo a calculadora da readequada.',
+    acao_acionavel: { tipo: 'ajustar_inicial_orgao', params: {}, label: '✅ Ajustar para o valor do órgão' },
     contexto: { itens_acima: o.itens_acima.slice(0, 30), total_inicial: o.total_inicial, total_edital: o.total_edital },
   }];
 }
@@ -520,10 +490,10 @@ function detectarItensZerados(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'itens_zerados_orcafascio',
     severidade: 'erro',
-    titulo: `${z.length} item(ns) com preço R$ 0,00 no Orçafascio`,
+    titulo: `${z.length} item(ns) estão com preço zero no Orçafascio`,
     mensagem: z.slice(0, 10).map((i) => `${i.item_codigo} ${i.codigo} ${i.descricao.slice(0, 60)}`).join('; ') +
       (z.length > 10 ? ` e mais ${z.length - 10}.` : '.'),
-    sugestao: 'Preencha o preço desses itens no Orçafascio (ou troque o código) e clique em "Conferir de novo".',
+    sugestao: 'Esses itens precisam de preço no Orçafascio. Depois que tiverem, eu confiro de novo.',
     acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
     contexto: { itens: z.slice(0, 30) },
   }];
@@ -536,10 +506,10 @@ function detectarFaltandoNoOrcafascio(ctx: ContextoAnalise): Diagnostico[] {
   return [{
     tipo: 'itens_faltando_orcafascio',
     severidade: 'erro',
-    titulo: `${f.length} item(ns) do edital não estão no Orçafascio (${brl(soma)})`,
+    titulo: `${f.length} item(ns) do edital não entraram no Orçafascio (${brl(soma)})`,
     mensagem: f.slice(0, 10).map((i) => `${i.item_codigo} ${i.descricao.slice(0, 60)} (${brl(i.total_edital)})`).join('; ') +
       (f.length > 10 ? ` e mais ${f.length - 10}.` : '.'),
-    sugestao: 'Adicione esses itens no Orçafascio com a mesma numeração do edital e clique em "Conferir de novo".',
+    sugestao: 'Esses itens precisam entrar no Orçafascio com a mesma numeração do edital. Depois eu confiro de novo.',
     acao_acionavel: { tipo: 'reconferir_inicial', params: {}, label: '🔄 Conferir de novo' },
     contexto: { itens: f.slice(0, 30) },
   }];

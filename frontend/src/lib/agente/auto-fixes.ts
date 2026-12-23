@@ -359,6 +359,55 @@ export async function forcarTotalOrcamentoBase(
 }
 
 /**
+ * O agente traz a proposta inicial (orçamento base no Orçafascio) para dentro
+ * do valor do órgão, sem passar dele: "Ajustar valor → Somente Preços" (a mão
+ * de obra fica igual). Qualquer editor da licitação pode; o alvo é calculado
+ * no servidor a partir da planilha do edital.
+ */
+export async function ajustarInicialAoOrgao(
+  licitacaoId: string,
+): Promise<AutoFixResult & { total_antes?: number; total_depois?: number; valor_orgao?: number }> {
+  const negado = await negarEdicao(licitacaoId);
+  if (negado) return { error: negado };
+  const supabase = await createClient();
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return { error: 'Não autenticado.' };
+  const { data: creds } = await createAdminClient()
+    .from('api_credentials')
+    .select('id, metadata, escopo, owner_id')
+    .eq('provider', 'orcafascio')
+    .eq('ativo', true);
+  const cred = (creds ?? []).find(
+    (c) => (c.metadata as { auth_type?: string } | null)?.auth_type === 'web' &&
+      (c.escopo !== 'pessoal' || c.owner_id === session.user.id),
+  );
+  if (!cred) return { error: 'Não há login do Orçafascio cadastrado no sistema.' };
+  const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/orcafascio-ajustar-total`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ licitacao_id: licitacaoId, credential_id: cred.id, modo: 'teto_orgao' }),
+  });
+  let body: Record<string, unknown> = {};
+  try { body = JSON.parse(await res.text()); } catch { /* resposta não-JSON */ }
+  if (!res.ok) return { error: (body.error as string) ?? `O Orçafascio não aceitou o ajuste (${res.status}).` };
+  revalidatePath(`/licitacoes/${licitacaoId}`);
+  const antes = Number(body.total_antes);
+  const depois = Number(body.total_depois);
+  const fmt = (n: number) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  return {
+    ok: true,
+    total_antes: antes,
+    total_depois: depois,
+    valor_orgao: Number(body.valor_alvo_aplicado ?? body.valor_orgao),
+    mensagem: body.ja_estava_dentro
+      ? `A proposta inicial já estava dentro do valor do órgão (${fmt(depois)}).`
+      : `Ajustei a proposta inicial no Orçafascio: era ${fmt(antes)}, agora é ${fmt(depois)} — dentro do valor do órgão. ` +
+        'A mão de obra ficou igual; o ajuste foi só em materiais e equipamentos.',
+    mudancas: body.ja_estava_dentro ? 0 : 1,
+  };
+}
+
+/**
  * AUTO-FIX 6: Despacha por tipo de diagnóstico.
  * Cada `tipo` mapeia pra uma função específica.
  *

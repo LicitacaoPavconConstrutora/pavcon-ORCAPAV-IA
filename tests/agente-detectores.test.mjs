@@ -32,7 +32,7 @@ test('com Orçafascio lido: mostra o que está acima do órgão e some o ruído'
   });
   const tipos = ds.map((d) => d.tipo);
   assert.deepEqual(tipos, ['inicial_acima_do_orgao']);
-  assert.equal(ds[0].acao_acionavel.tipo, 'reconferir_inicial');
+  assert.equal(ds[0].acao_acionavel.tipo, 'ajustar_inicial_orgao'); // o agente resolve sozinho
   assert.match(ds[0].mensagem, /3\.1\.3/);
 });
 

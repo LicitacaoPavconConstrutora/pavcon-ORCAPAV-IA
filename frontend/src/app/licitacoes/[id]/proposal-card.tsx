@@ -429,9 +429,18 @@ export function ProposalCard({
             {c.acima_do_orgao && (
               <>
                 <p className="text-red-900">
-                  O valor do órgão é o máximo para a contratação. A engenharia ajusta no Orçafascio os itens abaixo
-                  (do maior para o menor). Depois marque a caixa: o OrçaPav lê o Orçafascio de novo e atualiza a calculadora.
+                  O valor do órgão é o máximo para a contratação. O agente do OrçaPav ajusta sozinho a proposta inicial
+                  no Orçafascio para ficar igual ou abaixo dele, sem mexer na mão de obra, e atualiza esta calculadora.
+                  Abaixo, os itens que estão acima, do maior para o menor.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('orcapav:ajustar-orgao'))}
+                  disabled={isPending}
+                  className="ds-btn ds-btn-p ds-btn-sm"
+                >
+                  Ajustar agora para o valor do órgão
+                </button>
                 <label className="flex cursor-pointer items-center gap-2 rounded border border-red-300 bg-white px-2 py-1.5 font-medium text-red-900">
                   <input
                     type="checkbox"
@@ -440,7 +449,7 @@ export function ProposalCard({
                     disabled={isPending}
                     className="h-4 w-4"
                   />
-                  {isPending ? 'Lendo o Orçafascio…' : 'A engenharia já ajustou no Orçafascio — conferir de novo'}
+                  {isPending ? 'Lendo o Orçafascio…' : 'Alguém ajustou itens direto no Orçafascio — conferir de novo'}
                 </label>
               </>
             )}

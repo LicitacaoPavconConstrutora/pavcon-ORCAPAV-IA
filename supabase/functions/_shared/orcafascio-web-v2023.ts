@@ -811,7 +811,12 @@ export async function ajustarValorEstrito(
    * Acórdão 938/2014 TCU), 4 = "Ajuste RDC" (mexe em tudo, inclusive MO).
    * Com tipo 3 e pct, o total cai MENOS que pct% (a MO fica igual): o alvo
    * exato não é conhecido antes, então a conferência é "caiu, e no máximo pct%". */
-  opcoes: { pct?: number; tipo?: 3 | 4; descontavel?: number } = {},
+  opcoes: {
+    pct?: number; tipo?: 3 | 4; descontavel?: number;
+    /** Teto: o total final não pode passar de valorFinal (valor do órgão).
+     * Mira R$ 0,50 abaixo e só aceita resultado ≤ valorFinal. */
+    teto?: boolean;
+  } = {},
 ): Promise<ResultadoAjuste> {
   const base = `/v2023/orc/orcamentos/${budgetId}`;
   const tipo = opcoes.tipo ?? 3;
@@ -835,12 +840,15 @@ export async function ajustarValorEstrito(
   // ficou 452.961,99). Por isso o ajuste é feito em passadas: a primeira revela
   // quanto do orçamento é descontável; as seguintes pedem um valor mais baixo
   // para o que falta cair, até o total bater.
-  const tolFinal = Math.max(1, valorFinal * 0.0002);
+  const teto = opcoes.teto === true;
+  const limite = valorFinal;
+  if (teto) valorFinal = Math.round((valorFinal - 0.5) * 100) / 100;
+  const tolFinal = teto ? 1 : Math.max(1, valorFinal * 0.0002);
   const passos: PassoAjuste[] = [];
   let pedido = valorFinal;
   let antesOriginal: number | null = null;
   let r: ResultadoAjuste | null = null;
-  for (let passada = 1; passada <= 4; passada++) {
+  for (let passada = 1; passada <= (teto ? 6 : 4); passada++) {
     // Na primeira passada, se a parte descontável (sem MO, com BDI) é
     // conhecida, já pede o valor que faz o total cair o que falta.
     if (passada === 1 && tipo === 3 && opcoes.descontavel != null && opcoes.descontavel > 0) {
@@ -857,7 +865,7 @@ export async function ajustarValorEstrito(
     const antes = r.total_antes, depois = r.total_depois;
     if (antes == null || depois == null) throw erro(200, 'não li o total no Orçafascio', { passos });
     const falta = depois - valorFinal;
-    if (Math.abs(falta) <= tolFinal || tipo === 4) break;
+    if ((Math.abs(falta) <= tolFinal && (!teto || depois <= limite)) || (tipo === 4 && !teto)) break;
     // fração aplicada nesta passada e parte descontável que ela revelou
     const fracao = (antes - pedido) / antes;
     const caiu = antes - depois;
@@ -869,7 +877,7 @@ export async function ajustarValorEstrito(
   }
   const depois = r!.total_depois;
   const tolAceite = Math.max(1, valorFinal * 0.002);
-  if (depois == null || Math.abs(depois - valorFinal) > tolAceite) {
+  if (depois == null || Math.abs(depois - valorFinal) > tolAceite || (teto && depois > limite)) {
     throw erro(200, `o total ficou em ${fmt(depois)} (antes ${fmt(antesOriginal)}, alvo ${precoBR(valorFinal)})`,
       { passos, total_antes: antesOriginal, total_depois: depois });
   }
