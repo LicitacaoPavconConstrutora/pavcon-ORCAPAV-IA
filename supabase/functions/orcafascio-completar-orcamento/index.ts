@@ -16,6 +16,7 @@
 // Body: { licitacao_id, credential_id }   (credential_id = login web)
 // =============================================================================
 
+import { ehCodigoNosso } from '../_shared/codigo-proprio.ts';
 import { handleCorsPreflight } from '../_shared/cors.ts';
 import { errorResponse, jsonResponse } from '../_shared/json.ts';
 import {
@@ -96,9 +97,12 @@ Deno.serve(async (req: Request) => {
     // Insumos próprios que o próprio OrçaPav pôs no orçamento e ficaram com
     // preço zero (Lago Rodrigues, 23/12/2026: preço gravado para SP, orçamento
     // em MA): o agente corrige o preço; os demais zerados só são informados.
-    const ehNosso = (c: string) => c.startsWith(`ITEM_${prefixo}_`) || c.startsWith('FALLBACK_');
-    const nossosZerados = antes.itens.filter((i) => !(i.total_com_bdi > 0) && i.base === 'Emp' && ehNosso(i.codigo));
-    const zerados = antes.itens.filter((i) => !(i.total_com_bdi > 0) && !(i.base === 'Emp' && ehNosso(i.codigo))).map((i) => ({
+    // Só INSUMO: no formato atual a composição própria e o insumo de valor
+    // fechado terminam os dois em "-B8B5F8" (_shared/codigo-proprio.ts).
+    const ehNosso = (i: { codigo: string; tipo?: string }) =>
+      i.tipo !== 'composition' && ehCodigoNosso(i.codigo, licitacaoId);
+    const nossosZerados = antes.itens.filter((i) => !(i.total_com_bdi > 0) && i.base === 'Emp' && ehNosso(i));
+    const zerados = antes.itens.filter((i) => !(i.total_com_bdi > 0) && !(i.base === 'Emp' && ehNosso(i))).map((i) => ({
       item_codigo: i.item_codigo, codigo: i.codigo, base: i.base, descricao: i.descricao,
     }));
     if (faltando.length === 0 && nossosZerados.length === 0) {
@@ -195,7 +199,7 @@ Deno.serve(async (req: Request) => {
     for (const ms of [4000, 6000, 8000, 10000]) {
       await esperar(ms);
       depois = await ler();
-      const presentes = new Set(depois.itens.filter((i) => i.total_com_bdi > 0 || !ehNosso(i.codigo)).map((i) => i.item_codigo));
+      const presentes = new Set(depois.itens.filter((i) => i.total_com_bdi > 0 || !ehNosso(i)).map((i) => i.item_codigo));
       if (preparados.every((p) => presentes.has(p.item_codigo)) && corrigidos.every((c) => presentes.has(c.item_codigo))) break;
     }
     // Preço corrigido no MyBase mas o orçamento continua lendo zero
