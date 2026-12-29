@@ -42,6 +42,12 @@
 //   }
 // =============================================================================
 
+import {
+  codigoComposicaoSemDetalhe,
+  codigoProprio,
+  ehInsumoValorFechado,
+  FORMATO_CODIGO_ATUAL,
+} from '../_shared/codigo-proprio.ts';
 import { handleCorsPreflight } from '../_shared/cors.ts';
 import { errorResponse, jsonResponse } from '../_shared/json.ts';
 import {
@@ -94,6 +100,7 @@ interface ComposicaoExtraida {
 }
 
 interface ComposicaoPropriaItem {
+  id?: string;
   composicao_extraida_id: string;
   classe: string;
   codigo: string | null;
@@ -656,7 +663,7 @@ Deno.serve(async (req: Request) => {
     // a UI do Orçafascio acaba alfabetizando os sub-itens.
     const { data: subItens, error: subErr } = await admin
       .from('composicao_propria_itens')
-      .select('composicao_extraida_id, classe, codigo, fonte, descricao, unidade, coeficiente, preco_unitario, ordem')
+      .select('id, composicao_extraida_id, classe, codigo, fonte, descricao, unidade, coeficiente, preco_unitario, ordem')
       .in('composicao_extraida_id', composicaoIds)
       .order('ordem', { ascending: true });
     if (subErr) {
@@ -833,21 +840,6 @@ Deno.serve(async (req: Request) => {
       //    "REG1"), usa esse (mais legível pro orçamentista — bate com a
       //    nomenclatura do órgão).
       // 2. Senão, fallback pra 'COMPOSIC_<item_codigo>'.
-      // Em todo caso, sanitiza removendo PONTOS/espaços — find_by_code do
-      // Orçafascio retorna 500 silencioso pra codes com múltiplos pontos
-      // (ex: "COMPOSIC_1.1.1"). Trocando ponto por underscore resolve.
-      // Sanitiza string pra ser code válido: trim + upper + remove acentos +
-      // troca não-alfanuméricos por underscore. Mantém máximo 40 chars.
-      const sanitize = (raw: string): string =>
-        raw
-          .normalize('NFD')
-          .replace(/[̀-ͯ]/g, '') // remove acentos
-          .toUpperCase()
-          .trim()
-          .replace(/[^A-Z0-9_-]/g, '_')
-          .replace(/_+/g, '_')
-          .replace(/^_|_$/g, '')
-          .slice(0, 40);
 
       // Code da composição no MyBase com PREFIXO da licitação.
       // BUG CRÍTICO (batalha teste, jun/2026): editais diferentes usavam
@@ -862,13 +854,17 @@ Deno.serve(async (req: Request) => {
       // (X comps × Y licitações) mas sem colisão silenciosa entre orçamentos.
       // O mesmo prefix é aplicado no cadastrar-orcamento (mybaseCode) pra
       // garantir match.
-      const licShort = licitacaoId.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const codigoBase = (
-        comp.codigo && comp.codigo.trim()
-          ? sanitize(comp.codigo)
-          : `COMPOSIC_${sanitize(comp.item_codigo)}`
-      );
-      const codigo = `${licShort}_${codigoBase}`.slice(0, 50);
+      //
+      // Formato e motivo do código: _shared/codigo-proprio.ts. O código
+      // visível ("COMP.02-B8B5F8") é o que aparece no orçamento. Composição
+      // sem detalhamento no edital não entra no orçamento (vai o insumo de
+      // valor fechado, com o código visível) e por isso recebe outro código.
+      const subsDoEdital = subItensByCompId.get(comp.id) ?? [];
+      const codigoVisivel = codigoProprio(comp.codigo, comp.item_codigo, licitacaoId);
+      const semDetalhe = subsDoEdital.every((s) => ehInsumoValorFechado(s.codigo, codigoVisivel));
+      const codigo = semDetalhe
+        ? codigoComposicaoSemDetalhe(comp.codigo, comp.item_codigo, licitacaoId)
+        : codigoVisivel;
       const descricao = (comp.descricao ?? 'Composição própria do edital').slice(0, 500);
       const unidade = (comp.unidade ?? 'Un').slice(0, 20);
 
@@ -1082,11 +1078,12 @@ Deno.serve(async (req: Request) => {
             ) / 100
             : 0;
         if (precoConhecido > 0) {
-          const fallbackCode = `FALLBACK_${codigo}`.slice(0, 50);
+          // Mesmo código da linha do orçamento: é ele que o orçamentista vê.
+          const fallbackCode = codigoVisivel;
           try {
             const { resource_code } = await upsertPricedResource(ctx, {
               code: fallbackCode,
-              description: `${descricao} (preço do edital — sem detalhamento de insumos)`,
+              description: descricao,
               unit: unidade,
               uf,
               groupId: grupo.id,
@@ -1188,14 +1185,26 @@ Deno.serve(async (req: Request) => {
         // Preço de fallback criado numa rodada anterior (composição sem
         // detalhamento no edital): é um resource do MyBase, não de banco
         // público. Sem isto, ao rodar o Passo 1 de novo ia como OUTROS.
-        if (s.codigo.startsWith('FALLBACK_')) {
+        if (ehInsumoValorFechado(s.codigo, codigoVisivel)) {
           // Insumo de valor fechado: vai direto ao orçamento no Passo 2
           // (a composição não aceita a base MYBASE). Só garante o preço.
+          // Gravado no formato antigo ("FALLBACK_B8B5F8_COMP_02"): passa
+          // para o código visível e atualiza a linha, para o orçamento sair
+          // com o código do edital sem precisar extrair de novo.
           try {
             await upsertPricedResource(ctx, {
-              code: s.codigo, description: s.descricao ?? descricao, unit: s.unidade ?? unidade, uf,
+              code: codigoVisivel, description: descricao, unit: s.unidade ?? unidade, uf,
               groupId: grupo.id, preco: Number(s.preco_unitario ?? 0), note: 'Valor fechado do edital.',
             });
+            if (s.codigo !== codigoVisivel && s.id) {
+              const { error: renErr } = await admin
+                .from('composicao_propria_itens')
+                .update({ codigo: codigoVisivel, orcafascio_resource_id: codigoVisivel })
+                .eq('id', s.id);
+              if (renErr) {
+                warnings.push(`Insumo "${s.codigo}": preço gravado como "${codigoVisivel}", mas não consegui atualizar o registro (${renErr.message.slice(0, 120)}).`);
+              }
+            }
           } catch (e) {
             warnings.push(`Insumo "${s.codigo}": não consegui gravar o preço (${e instanceof Error ? e.message.slice(0, 120) : String(e)}).`);
           }
@@ -1517,9 +1526,12 @@ Deno.serve(async (req: Request) => {
           // perder os números e avisos da rodada que realmente cadastrou.
           reexecutado_em: new Date().toISOString(),
           reexecucao_sem_efeito: true,
+          // Rodada sem efeito = toda composição foi achada pelo código atual.
+          formato_codigo: FORMATO_CODIGO_ATUAL,
           composicoes_puladas: composicoesPuladas,
         }
         : {
+          formato_codigo: FORMATO_CODIGO_ATUAL,
           composicoes_criadas: composicoesCriadas,
           composicoes_puladas: composicoesPuladas,
           itens_adicionados: itensAdicionados,

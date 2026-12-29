@@ -30,6 +30,7 @@
 //   }
 // =============================================================================
 
+import { codigoProprio, ehInsumoValorFechado } from '../_shared/codigo-proprio.ts';
 import { handleCorsPreflight } from '../_shared/cors.ts';
 import { errorResponse, jsonResponse } from '../_shared/json.ts';
 import {
@@ -293,12 +294,18 @@ Deno.serve(async (req: Request) => {
     // ---- 1) Carrega licitação + composições -----------------------------------
     const { data: licitacao, error: licErr } = await admin
       .from('licitacoes')
-      .select('id, titulo, numero_edital, orgao_licitante, municipio, uf, status, bdi_referencia_edital')
+      .select('id, titulo, numero_edital, orgao_licitante, municipio, uf, status, bdi_referencia_edital, cadastro_resumo')
       .eq('id', licitacaoId)
       .maybeSingle();
     if (licErr || !licitacao) {
       return errorResponse(404, 'Licitação não encontrada.', licErr?.message);
     }
+    // Formato do código das composições próprias no MyBase, como o Passo 1
+    // gravou. Sem registro: Passo 1 rodou antes do formato 2 (código antigo).
+    const formatoCodigo = Number(
+      ((licitacao.cadastro_resumo as { mybase?: { formato_codigo?: number } } | null)
+        ?.mybase?.formato_codigo) ?? 1,
+    );
     const ALLOWED = new Set([
       'aguardando_revisao_humana',
       'criando_composicoes_edital',
@@ -571,7 +578,12 @@ Deno.serve(async (req: Request) => {
     // composição, então a linha vai ao orçamento como o próprio insumo (base
     // Emp), com a quantidade do edital. Antes entrava a composição vazia, R$ 0
     // (TESTE BATALHA 3.5.1 Iluminação, R$ 27.220,50).
-    const propriaIds = comps.filter((c) => c.tipo_linha === 'servico' && c.fonte === 'PROPRIA').map((c) => c.id);
+    const proprias = comps.filter((c) => c.tipo_linha === 'servico' && c.fonte === 'PROPRIA');
+    const propriaIds = proprias.map((c) => c.id);
+    const codigoVisivelPorId = new Map<string, string>(proprias.map((c) => [
+      c.id as string,
+      codigoProprio(c.codigo as string | null, c.item_codigo as string, licitacaoId),
+    ]));
     const insumoValorFechado = new Map<string, string>();
     if (propriaIds.length > 0) {
       const { data: subs } = await admin
@@ -585,7 +597,8 @@ Deno.serve(async (req: Request) => {
         porComp.set(s.composicao_extraida_id as string, lista);
       }
       for (const [id, codigos] of porComp) {
-        if (codigos.length > 0 && codigos.every((c) => c.startsWith('FALLBACK_'))) insumoValorFechado.set(id, codigos[0]);
+        const visivel = codigoVisivelPorId.get(id) ?? '';
+        if (codigos.length > 0 && codigos.every((c) => ehInsumoValorFechado(c, visivel))) insumoValorFechado.set(id, codigos[0]);
       }
     }
 
@@ -622,23 +635,12 @@ Deno.serve(async (req: Request) => {
         // find_by_code dá 500 silencioso pra codes com múltiplos pontos.
         // Estratégia: usa código próprio do edital quando preenchido (mais
         // legível pro orçamentista), senão fallback pra COMPOSIC_<item>.
-        const sanitize = (raw: string): string =>
-          raw.normalize('NFD').replace(/[̀-ͯ]/g, '')
-            .toUpperCase().trim()
-            .replace(/[^A-Z0-9_-]/g, '_')
-            .replace(/_+/g, '_').replace(/^_|_$/g, '')
-            .slice(0, 40);
-        // Code com PREFIXO da licitação — espelha cadastrar-edital pra
-        // garantir que orçamento e MyBase apontem pra mesma composição
-        // (sem colisão silenciosa entre licitações com codes genéricos
-        // como COMP01). Vide comentário no cadastrar-edital pra contexto.
-        const licShort = licitacaoId.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, '');
-        const codigoBase = (
-          c.codigo && (c.codigo as string).trim()
-            ? sanitize(c.codigo as string)
-            : `COMPOSIC_${sanitize(c.item_codigo as string)}`
+        // Mesmo código que o Passo 1 usou ao criar a composição no MyBase.
+        // O Passo 1 grava o formato no cadastro_resumo; sem esse registro a
+        // composição foi criada no formato antigo. Ver _shared/codigo-proprio.ts.
+        const mybaseCode = codigoProprio(
+          c.codigo as string | null, c.item_codigo as string, licitacaoId, formatoCodigo,
         );
-        const mybaseCode = `${licShort}_${codigoBase}`.slice(0, 50);
         // NORMALIZAÇÃO DE CÓDIGOS (SEINFRA cooper, jun/2026):
         // Codes extraídos do PDF às vezes têm formatação atípica que faz
         // Orçafascio não encontrar no catálogo → item entra com R$ 0,00.

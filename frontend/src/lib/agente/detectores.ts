@@ -493,7 +493,9 @@ function detectarItensZerados(ctx: ContextoAnalise): Diagnostico[] {
     titulo: `${z.length} item(ns) estão com preço zero no Orçafascio`,
     mensagem: z.slice(0, 10).map((i) => `${i.item_codigo} ${i.codigo} ${i.descricao.slice(0, 60)}`).join('; ') +
       (z.length > 10 ? ` e mais ${z.length - 10}.` : '.'),
-    ...(z.some((i) => /^(ITEM_|FALLBACK_)/.test(i.codigo))
+    // Nossos: ITEM_/FALLBACK_ (formato antigo) ou código terminado no ID da
+    // licitação, "COMP.02-B8B5F8" (supabase/functions/_shared/codigo-proprio.ts).
+    ...(z.some((i) => /^(ITEM_|FALLBACK_)|-[0-9A-F]{6}$/.test(i.codigo))
       ? {
         sugestao: 'Alguns são itens que eu mesmo incluí: vou gravar o preço do edital neles.',
         acao_acionavel: { tipo: 'completar_orcamento', params: {}, label: '🔧 Corrigir o preço' },

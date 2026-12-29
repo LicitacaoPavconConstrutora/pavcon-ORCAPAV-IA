@@ -13,6 +13,8 @@
 
 export interface ItemInicial {
   item_codigo: string;
+  /** composição ou insumo, como o Orçafascio marca o item */
+  tipo?: 'composition' | 'resource';
   descricao: string;
   base: string;
   codigo: string;
@@ -51,6 +53,7 @@ export function lerOrcamentoInicial(json: { items?: Record<string, No>; prices?:
       if (no.kind === 'composition' || no.kind === 'resource') {
         itens.push({
           item_codigo: String(no.itemization ?? ''),
+          tipo: no.kind,
           descricao: String(no.descr ?? ''),
           base: String(no.base ?? ''),
           codigo: String(no.code ?? ''),
